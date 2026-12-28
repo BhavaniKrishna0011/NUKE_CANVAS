@@ -1407,7 +1407,20 @@ fn read_claude_session(_pid: i32, cwd: &str, session_id: &str) -> ClaudeSession 
     let proj_dir = home.join(".claude/projects").join(encode_cwd_for_claude(cwd));
     let exact_path = if !session_id.is_empty() {
         let p = proj_dir.join(format!("{session_id}.jsonl"));
-        if p.is_file() { Some(p) } else { None }
+        if p.is_file() {
+            Some(p)
+        } else {
+            // Worktree fallback: Claude updates `cwd` in sessions/<pid>.json when entering a worktree,
+            // but keeps writing the .jsonl file under the original project directory.
+            fs::read_dir(home.join(".claude/projects"))
+                .ok()
+                .and_then(|entries| {
+                    entries.flatten().find_map(|e| {
+                        let cand = e.path().join(format!("{session_id}.jsonl"));
+                        if cand.is_file() { Some(cand) } else { None }
+                    })
+                })
+        }
     } else {
         None
     };
