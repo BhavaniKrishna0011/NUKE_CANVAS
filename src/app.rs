@@ -7,6 +7,7 @@ mod files;
 mod room_view;
 mod icons;
 mod launch;
+mod mpv;
 mod layout;
 mod sidebar;
 mod toolbar;
