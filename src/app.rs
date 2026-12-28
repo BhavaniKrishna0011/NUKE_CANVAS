@@ -187,6 +187,7 @@ pub struct NukeApp {
     inline_edit: Option<InlineEdit>,
     last_pointer_world: Option<Pos2>,
     clipboard_note_toast: Option<(String, Instant)>,
+    confirm_kill: Option<(i32, Instant)>,
     anim_start: Instant,
 
     // Table state
@@ -269,6 +270,7 @@ impl NukeApp {
             inline_edit: None,
             last_pointer_world: None,
             clipboard_note_toast: None,
+            confirm_kill: None,
             anim_start: Instant::now(),
             search: String::new(),
             role_filter: 0,
@@ -1018,6 +1020,27 @@ impl NukeApp {
             });
     }
 
+    fn kill_pid(&mut self, pid: i32, force: bool) {
+        let sig = if force { "-KILL" } else { "-TERM" };
+        let res = Command::new("kill")
+            .args([sig, &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match res {
+            Ok(st) if st.success() => {
+                let lbl = if force { "Killed" } else { "Stopped" };
+                self.toast(format!("{lbl} PID {pid}"));
+                self.confirm_kill = None;
+                self.selection = None;
+                self.refresh();
+            }
+            Ok(_) => self.toast(format!("Failed to kill PID {pid}")),
+            Err(e) => self.toast(format!("Kill error: {e}")),
+        }
+    }
+
     fn open_in_kitty(&mut self, pid: i32, cwd: &str, is_claude: bool) {
         // 1. If this process already lives inside a Kitty window in Hyprland, focus it directly
         if let Some(addr) = find_kitty_window_for_pid(pid) {
@@ -1309,6 +1332,55 @@ impl NukeApp {
         ui.add_space(4.0);
         if let Some((pid, cwd, is_c)) = open_req {
             self.open_in_kitty(pid, &cwd, is_c);
+        }
+
+        // Kill / Stop session controls for Claude & AGY nodes
+        let kill_target = match &node.kind {
+            NodeKind::Claude(ci) => self.state.claudes.get(*ci).map(|c| c.pid),
+            NodeKind::AgySub(ci, ai) => self
+                .state
+                .claudes
+                .get(*ci)
+                .and_then(|c| c.agys.get(*ai))
+                .map(|a| a.pid),
+            NodeKind::AgyOrphan(oi) => self.state.orphan_agys.get(*oi).map(|a| a.pid),
+            _ => None,
+        };
+        if let Some(pid) = kill_target {
+            let mut do_kill: Option<bool> = None;
+            ui.horizontal(|ui| {
+                let armed = self
+                    .confirm_kill
+                    .is_some_and(|(p, until)| p == pid && Instant::now() < until);
+                if armed {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Confirm Stop").color(Color32::WHITE)).fill(N8N))
+                        .clicked()
+                    {
+                        do_kill = Some(false);
+                    }
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Force (-9)").color(Color32::WHITE)).fill(Color32::from_rgb(0xb9, 0x1c, 0x1c)))
+                        .clicked()
+                    {
+                        do_kill = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_kill = None;
+                    }
+                } else if ui
+                    .add(egui::Button::new(egui::RichText::new("Kill Session").color(N8N)).stroke(Stroke::new(1.0_f32, N8N)))
+                    .clicked()
+                {
+                    self.confirm_kill = Some((pid, Instant::now() + Duration::from_secs(5)));
+                }
+            });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            if let Some(force) = do_kill {
+                self.kill_pid(pid, force);
+            }
         }
 
         match &node.kind {
@@ -2735,6 +2807,7 @@ impl NukeApp {
                     if self.sort_desc { ord.reverse() } else { ord }
                 });
 
+                let mut table_kill: Option<(i32, bool)> = None;
                 egui::ScrollArea::both().show(ui, |ui| {
                     egui::Grid::new("proc_table").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                         for (col, lbl) in [
@@ -2755,6 +2828,7 @@ impl NukeApp {
                             }
                         }
                         ui.label("Up");
+                        ui.label("Action");
                         ui.label("Command");
                         ui.end_row();
 
@@ -2773,11 +2847,25 @@ impl NukeApp {
                             ui.label(egui::RichText::new(format!("{:.1}", p.cpu_pct)).monospace().size(11.5).color(if p.cpu_pct >= 10.0 { N8N } else { TEXT }));
                             ui.label(egui::RichText::new(format!("{:.1}M", p.mem_mb)).monospace().size(11.5));
                             ui.label(egui::RichText::new(&p.uptime).monospace().size(11.0).color(DIM));
+                            let armed = self
+                                .confirm_kill
+                                .is_some_and(|(kp, until)| kp == p.pid && Instant::now() < until);
+                            if armed {
+                                if ui.add(egui::Button::new(egui::RichText::new("Confirm").color(Color32::WHITE).size(10.5)).fill(N8N)).clicked() {
+                                    table_kill = Some((p.pid, false));
+                                }
+                            } else if ui.add(egui::Button::new(egui::RichText::new("Kill").color(N8N).size(10.5)).frame(false)).clicked() {
+                                self.confirm_kill = Some((p.pid, Instant::now() + Duration::from_secs(5)));
+                            }
                             ui.label(egui::RichText::new(ellipsize(&p.cmd, 90)).monospace().size(11.0).color(MUTED));
                             ui.end_row();
                         }
                     });
                 });
+                drop(rows);
+                if let Some((pid, force)) = table_kill {
+                    self.kill_pid(pid, force);
+                }
             });
     }
 }
