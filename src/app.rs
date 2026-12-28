@@ -1,0 +1,2380 @@
+use crate::board::{self, BoardItem};
+use crate::proc_scan::{ProcScanner, SystemState};
+use egui::{
+    Align2, Color32, ColorImage, CursorIcon, FontId, Key, Painter, Pos2, Rect,
+    Rounding, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+};
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+// n8n dark palette
+const BG_CANVAS: Color32 = Color32::from_rgb(0x1f, 0x20, 0x22);
+const DOT_COLOR: Color32 = Color32::from_rgb(0x36, 0x38, 0x3b);
+const BG_BAR: Color32 = Color32::from_rgb(0x26, 0x27, 0x2a);
+const BG_NODE: Color32 = Color32::from_rgb(0x2e, 0x30, 0x33);
+const BG_INPUT: Color32 = Color32::from_rgb(0x1d, 0x1e, 0x20);
+const BORDER: Color32 = Color32::from_rgb(0x3d, 0x3f, 0x44);
+const BORDER_STRONG: Color32 = Color32::from_rgb(0x56, 0x59, 0x60);
+const TEXT: Color32 = Color32::from_rgb(0xec, 0xee, 0xf0);
+const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa0, 0xa6);
+const DIM: Color32 = Color32::from_rgb(0x6f, 0x74, 0x7b);
+const N8N: Color32 = Color32::from_rgb(0xff, 0x6d, 0x5a);
+const CLAUDE: Color32 = Color32::from_rgb(0xe5, 0x93, 0x3c);
+const AGY: Color32 = Color32::from_rgb(0x4b, 0xa3, 0xe3);
+const CLI: Color32 = Color32::from_rgb(0x40, 0xb8, 0x83);
+const IDE: Color32 = Color32::from_rgb(0x9b, 0x87, 0xf5);
+const OK: Color32 = Color32::from_rgb(0x3d, 0xbb, 0x7d);
+
+const PALETTE: [&str; 5] = ["#9aa0a6", "#ff6d5a", "#e5933c", "#4ba3e3", "#40b883"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Canvas,
+    Table,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Select,
+    Hand,
+    Rect,
+    Arrow,
+    Pen,
+    Text,
+    Eraser,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortCol {
+    Pid,
+    Ppid,
+    Role,
+    Name,
+    Cpu,
+    Ram,
+}
+
+#[derive(Clone)]
+enum NodeKind {
+    Root,
+    Claude(usize), // index into state.claudes
+    AgySub(usize, usize), // claude idx, agy idx
+    Children(usize), // claude idx
+    AgyOrphan(usize), // index into state.orphan_agys
+}
+
+#[derive(Clone)]
+struct FlowNode {
+    id: String,
+    kind: NodeKind,
+    title: String,
+    sub: String,
+    foot: String,
+    badge: &'static str,
+    accent: Color32,
+    has_in: bool,
+    has_out: bool,
+    parent_id: Option<String>,
+    size: Vec2,
+}
+
+#[derive(Clone)]
+struct FlowEdge {
+    from: String,
+    to: String,
+    color: Color32,
+    dashed: bool,
+    label: &'static str,
+}
+
+#[derive(Clone)]
+enum Selection {
+    Node(String),
+    Item(String),
+}
+
+#[derive(Clone)]
+enum DragMode {
+    Pan,
+    Node { id: String, start_world: Pos2, orig: Pos2 },
+    Item { id: String, start_world: Pos2, orig_snapshot: Vec<BoardItem>, last_world: Pos2 },
+    Handle { id: String, handle: HandleKind, orig_snapshot: Vec<BoardItem> },
+    DrawNew { id: String },
+    Erase { changed: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandleKind {
+    TL,
+    TR,
+    BL,
+    BR,
+    Start,
+    End,
+    ImgBR,
+    NoteBR,
+}
+
+#[derive(Clone)]
+struct InlineEdit {
+    item_id: String,
+    buffer: String,
+    just_opened: bool,
+    is_new_text: bool,
+    multiline: bool,
+}
+
+pub struct NukeApp {
+    state: SystemState,
+    scan_tx: Sender<()>,
+    scan_rx: Receiver<SystemState>,
+    scan_in_flight: bool,
+    last_refresh: Instant,
+    refresh_secs: u64,
+
+    tab: Tab,
+    tool: Tool,
+    color_hex: String,
+    stroke_width: f32,
+    show_inspector: bool,
+
+    // Canvas camera
+    pan: Vec2,
+    zoom: f32,
+    initialized_fit: bool,
+
+    // Live graph
+    node_positions: HashMap<String, Pos2>,
+    graph_nodes: Vec<FlowNode>,
+    graph_edges: Vec<FlowEdge>,
+
+    // Persistent Excalidraw-style board (/home/devils/NUKE/hub)
+    items: Vec<BoardItem>,
+    undo_stack: Vec<Vec<BoardItem>>,
+    redo_stack: Vec<Vec<BoardItem>>,
+    textures: HashMap<String, TextureHandle>,
+
+    // Interaction
+    selection: Option<Selection>,
+    drag: Option<DragMode>,
+    inline_edit: Option<InlineEdit>,
+    last_pointer_world: Option<Pos2>,
+    clipboard_note_toast: Option<(String, Instant)>,
+
+    // Table state
+    search: String,
+    role_filter: usize,
+    sort_col: SortCol,
+    sort_desc: bool,
+}
+
+impl NukeApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_n8n_theme(&cc.egui_ctx);
+        let (req_tx, req_rx) = mpsc::channel::<()>();
+        let (res_tx, res_rx) = mpsc::channel::<SystemState>();
+        let ctx_bg = cc.egui_ctx.clone();
+
+        thread::spawn(move || {
+            let mut scanner = ProcScanner::new();
+            // Send initial scan immediately off the UI thread
+            let _ = res_tx.send(scanner.scan());
+            ctx_bg.request_repaint();
+            while req_rx.recv().is_ok() {
+                // Drain any queued duplicate triggers
+                while req_rx.try_recv().is_ok() {}
+                if res_tx.send(scanner.scan()).is_err() {
+                    break;
+                }
+                ctx_bg.request_repaint();
+            }
+        });
+
+        let state = SystemState {
+            hostname: "scanning…".to_string(),
+            ..Default::default()
+        };
+        let items = board::load_board();
+
+        let mut app = Self {
+            state,
+            scan_tx: req_tx,
+            scan_rx: res_rx,
+            scan_in_flight: true,
+            last_refresh: Instant::now(),
+            refresh_secs: 5,
+            tab: Tab::Canvas,
+            tool: Tool::Select,
+            color_hex: PALETTE[0].to_string(),
+            stroke_width: 2.0,
+            show_inspector: true,
+            pan: Vec2::new(80.0, 80.0),
+            zoom: 1.0,
+            initialized_fit: false,
+            node_positions: HashMap::new(),
+            graph_nodes: Vec::new(),
+            graph_edges: Vec::new(),
+            items,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            textures: HashMap::new(),
+            selection: None,
+            drag: None,
+            inline_edit: None,
+            last_pointer_world: None,
+            clipboard_note_toast: None,
+            search: String::new(),
+            role_filter: 0,
+            sort_col: SortCol::Cpu,
+            sort_desc: true,
+        };
+        app.rebuild_graph();
+        app.auto_layout(true);
+        app
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.clipboard_note_toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
+    }
+
+    fn push_undo(&mut self) {
+        self.undo_stack.push(self.items.clone());
+        if self.undo_stack.len() > 80 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn save_board(&self) {
+        board::save_board(&self.items);
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.items.clone());
+            self.items = prev;
+            self.save_board();
+            self.toast("Undo");
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.items.clone());
+            self.items = next;
+            self.save_board();
+            self.toast("Redo");
+        }
+    }
+
+    fn refresh(&mut self) {
+        if !self.scan_in_flight {
+            self.scan_in_flight = true;
+            let _ = self.scan_tx.send(());
+        }
+        self.last_refresh = Instant::now();
+    }
+
+    fn poll_scan(&mut self) {
+        let mut latest = None;
+        while let Ok(s) = self.scan_rx.try_recv() {
+            latest = Some(s);
+        }
+        if let Some(s) = latest {
+            self.state = s;
+            self.scan_in_flight = false;
+            self.rebuild_graph();
+            self.auto_layout(false);
+        }
+    }
+
+    fn rebuild_graph(&mut self) {
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let s = &self.state;
+
+        nodes.push(FlowNode {
+            id: "root".to_string(),
+            kind: NodeKind::Root,
+            title: format!("Laptop · {}", s.hostname),
+            sub: format!("{} procs · load {:.2}", s.total_procs, s.loadavg[0]),
+            foot: format!("{:.1}/{:.1}G RAM", s.memory.used_gb, s.memory.total_gb),
+            badge: "HOST",
+            accent: MUTED,
+            has_in: false,
+            has_out: true,
+            parent_id: None,
+            size: Vec2::new(236.0, 78.0),
+        });
+
+        for (ci, c) in s.claudes.iter().enumerate() {
+            let cid = format!("claude-{}", c.pid);
+            let foot = if !c.session.last_prompt.is_empty() {
+                c.session.last_prompt.clone()
+            } else {
+                c.session.latest_action.clone()
+            };
+            nodes.push(FlowNode {
+                id: cid.clone(),
+                kind: NodeKind::Claude(ci),
+                title: c.display_name.clone(),
+                sub: format!("{} · {:.1}% · {:.0}M", c.pid, c.cpu_pct, c.mem_mb),
+                foot,
+                badge: "C",
+                accent: CLAUDE,
+                has_in: true,
+                has_out: true,
+                parent_id: None,
+                size: Vec2::new(248.0, 82.0),
+            });
+            edges.push(FlowEdge {
+                from: "root".to_string(),
+                to: cid.clone(),
+                color: Color32::from_rgb(0x60, 0x64, 0x6b),
+                dashed: false,
+                label: "",
+            });
+
+            for (ai, a) in c.agys.iter().enumerate() {
+                let aid = format!("agy-{}", a.pid);
+                let foot = if !a.latest_action.is_empty() {
+                    a.latest_action.clone()
+                } else {
+                    a.prompt.clone()
+                };
+                nodes.push(FlowNode {
+                    id: aid.clone(),
+                    kind: NodeKind::AgySub(ci, ai),
+                    title: a.display_name.clone(),
+                    sub: format!("{} · {:.1}% · {:.0}M", a.pid, a.cpu_pct, a.mem_mb),
+                    foot,
+                    badge: "A",
+                    accent: AGY,
+                    has_in: true,
+                    has_out: false,
+                    parent_id: Some(cid.clone()),
+                    size: Vec2::new(246.0, 82.0),
+                });
+                edges.push(FlowEdge {
+                    from: cid.clone(),
+                    to: aid,
+                    color: AGY,
+                    dashed: false,
+                    label: "subagent",
+                });
+            }
+
+            if !c.other_children.is_empty() {
+                let gid = format!("children-{}", c.pid);
+                let names = c
+                    .other_children
+                    .iter()
+                    .take(2)
+                    .map(|x| x.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                nodes.push(FlowNode {
+                    id: gid.clone(),
+                    kind: NodeKind::Children(ci),
+                    title: format!("MCP & Wrappers ({})", c.other_children.len()),
+                    sub: names,
+                    foot: String::new(),
+                    badge: "MCP",
+                    accent: MUTED,
+                    has_in: true,
+                    has_out: false,
+                    parent_id: Some(cid.clone()),
+                    size: Vec2::new(236.0, 62.0),
+                });
+                edges.push(FlowEdge {
+                    from: cid,
+                    to: gid,
+                    color: Color32::from_rgb(0x4b, 0x4f, 0x56),
+                    dashed: true,
+                    label: "",
+                });
+            }
+        }
+
+        for (oi, a) in s.orphan_agys.iter().enumerate() {
+            let is_ide = a.role == "ide-hub";
+            let oid = format!("agy-{}", a.pid);
+            nodes.push(FlowNode {
+                id: oid.clone(),
+                kind: NodeKind::AgyOrphan(oi),
+                title: a.display_name.clone(),
+                sub: format!("{} · {:.1}% · {:.0}M", a.pid, a.cpu_pct, a.mem_mb),
+                foot: a.cwd.clone(),
+                badge: if is_ide { "IDE" } else { ">_" },
+                accent: if is_ide { IDE } else { CLI },
+                has_in: true,
+                has_out: false,
+                parent_id: None,
+                size: Vec2::new(236.0, 78.0),
+            });
+            edges.push(FlowEdge {
+                from: "root".to_string(),
+                to: oid,
+                color: Color32::from_rgb(0x4b, 0x4f, 0x56),
+                dashed: true,
+                label: if is_ide { "ide" } else { "cli" },
+            });
+        }
+
+        self.graph_nodes = nodes;
+        self.graph_edges = edges;
+    }
+
+    fn auto_layout(&mut self, force: bool) {
+        let col_x = [80.0, 400.0, 730.0];
+        let gap_y = 122.0;
+
+        let mid_ids: Vec<String> = self
+            .graph_nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Claude(_) | NodeKind::AgyOrphan(_)))
+            .map(|n| n.id.clone())
+            .collect();
+
+        let mut y_cursor = 80.0;
+        let mut mid_centers = Vec::new();
+        for mid in &mid_ids {
+            let kids: Vec<String> = self
+                .graph_nodes
+                .iter()
+                .filter(|k| k.parent_id.as_deref() == Some(mid.as_str()))
+                .map(|k| k.id.clone())
+                .collect();
+            let span = kids.len().max(1) as f32;
+            let block_h = span * gap_y;
+            let ny = y_cursor + (block_h - gap_y) * 0.5;
+            if force || !self.node_positions.contains_key(mid) {
+                self.node_positions.insert(mid.clone(), Pos2::new(col_x[1], ny));
+            }
+            mid_centers.push(ny);
+            for (ki, kid) in kids.iter().enumerate() {
+                if force || !self.node_positions.contains_key(kid) {
+                    self.node_positions
+                        .insert(kid.clone(), Pos2::new(col_x[2], y_cursor + ki as f32 * gap_y));
+                }
+            }
+            y_cursor += block_h + 24.0;
+        }
+
+        let root_y = if !mid_centers.is_empty() {
+            let mn = mid_centers.iter().copied().fold(f32::INFINITY, f32::min);
+            let mx = mid_centers.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            (mn + mx) * 0.5
+        } else {
+            120.0
+        };
+        if force || !self.node_positions.contains_key("root") {
+            self.node_positions.insert("root".to_string(), Pos2::new(col_x[0], root_y));
+        }
+    }
+
+    fn fit_view(&mut self, canvas_rect: Rect) {
+        let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
+        let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for n in &self.graph_nodes {
+            if let Some(p) = self.node_positions.get(&n.id) {
+                min.x = min.x.min(p.x);
+                min.y = min.y.min(p.y);
+                max.x = max.x.max(p.x + n.size.x);
+                max.y = max.y.max(p.y + n.size.y);
+            }
+        }
+        if !min.x.is_finite() {
+            return;
+        }
+        let pad = 90.0;
+        let bw = (max.x - min.x + pad * 2.0).max(200.0);
+        let bh = (max.y - min.y + pad * 2.0).max(200.0);
+        self.zoom = (canvas_rect.width() / bw)
+            .min(canvas_rect.height() / bh)
+            .clamp(0.35, 1.15);
+        let cx = (min.x + max.x) * 0.5;
+        let cy = (min.y + max.y) * 0.5;
+        self.pan = Vec2::new(
+            canvas_rect.width() * 0.5 - cx * self.zoom,
+            canvas_rect.height() * 0.5 - cy * self.zoom,
+        );
+    }
+
+    fn world_to_screen(&self, canvas_rect: Rect, p: Pos2) -> Pos2 {
+        Pos2::new(
+            canvas_rect.left() + self.pan.x + p.x * self.zoom,
+            canvas_rect.top() + self.pan.y + p.y * self.zoom,
+        )
+    }
+
+    fn screen_to_world(&self, canvas_rect: Rect, p: Pos2) -> Pos2 {
+        Pos2::new(
+            (p.x - canvas_rect.left() - self.pan.x) / self.zoom,
+            (p.y - canvas_rect.top() - self.pan.y) / self.zoom,
+        )
+    }
+
+    fn paste_from_clipboard(&mut self, canvas_rect: Rect) {
+        let origin = self
+            .last_pointer_world
+            .unwrap_or_else(|| self.screen_to_world(canvas_rect, canvas_rect.center()));
+
+        // 1. Try native arboard clipboard image
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(img) = cb.get_image() {
+                if let Ok((fname, url)) = board::save_rgba_image(img.width, img.height, &img.bytes) {
+                    let max_w = 360.0_f32;
+                    let ratio = if img.width as f32 > max_w {
+                        max_w / img.width as f32
+                    } else {
+                        1.0
+                    };
+                    let w = (img.width as f32 * ratio).max(80.0);
+                    let h = (img.height as f32 * ratio).max(60.0);
+                    self.push_undo();
+                    let id = board::new_id("img");
+                    self.items.push(BoardItem::Image {
+                        id: id.clone(),
+                        url,
+                        filename: fname.clone(),
+                        x: (origin.x - w * 0.5).round(),
+                        y: (origin.y - h * 0.5).round(),
+                        w: w.round(),
+                        h: h.round(),
+                    });
+                    self.selection = Some(Selection::Item(id));
+                    self.save_board();
+                    self.toast(format!("Saved {fname}"));
+                    return;
+                }
+            }
+        }
+
+        // 2. Wayland wl-paste fallback for image/png
+        if let Ok(out) = Command::new("wl-paste").args(["--type", "image/png"]).output() {
+            if out.status.success() && out.stdout.len() > 16 {
+                if let Ok(dyn_img) = image::load_from_memory(&out.stdout) {
+                    let rgba = dyn_img.to_rgba8();
+                    let (iw, ih) = (rgba.width() as usize, rgba.height() as usize);
+                    if let Ok((fname, url)) = board::save_rgba_image(iw, ih, rgba.as_raw()) {
+                        let max_w = 360.0_f32;
+                        let ratio = if iw as f32 > max_w { max_w / iw as f32 } else { 1.0 };
+                        let w = (iw as f32 * ratio).max(80.0);
+                        let h = (ih as f32 * ratio).max(60.0);
+                        self.push_undo();
+                        let id = board::new_id("img");
+                        self.items.push(BoardItem::Image {
+                            id: id.clone(),
+                            url,
+                            filename: fname.clone(),
+                            x: (origin.x - w * 0.5).round(),
+                            y: (origin.y - h * 0.5).round(),
+                            w: w.round(),
+                            h: h.round(),
+                        });
+                        self.selection = Some(Selection::Item(id));
+                        self.save_board();
+                        self.toast(format!("Saved {fname}"));
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback: paste text as an editable Note card
+        let text = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok())
+            .or_else(|| {
+                Command::new("wl-paste")
+                    .arg("--no-newline")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            })
+            .unwrap_or_default();
+
+        if !text.trim().is_empty() {
+            self.push_undo();
+            let id = board::new_id("note");
+            self.items.push(BoardItem::Note {
+                id: id.clone(),
+                x: (origin.x - 110.0).round(),
+                y: (origin.y - 36.0).round(),
+                w: 240.0,
+                text: text.trim().to_string(),
+                color: self.color_hex.clone(),
+                font_size: 13.0,
+            });
+            self.selection = Some(Selection::Item(id));
+            self.save_board();
+            self.toast("Pasted note saved");
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let origin = self
+            .last_pointer_world
+            .unwrap_or_else(|| self.screen_to_world(canvas_rect, canvas_rect.center()));
+        for (idx, file) in dropped.iter().enumerate() {
+            if let Some(path) = &file.path {
+                if let Ok((fname, url, iw, ih)) = board::copy_image_to_hub(path) {
+                    let max_w = 360.0_f32;
+                    let ratio = if iw as f32 > max_w { max_w / iw as f32 } else { 1.0 };
+                    let w = (iw as f32 * ratio).max(80.0);
+                    let h = (ih as f32 * ratio).max(60.0);
+                    self.push_undo();
+                    let id = board::new_id("img");
+                    self.items.push(BoardItem::Image {
+                        id: id.clone(),
+                        url,
+                        filename: fname.clone(),
+                        x: (origin.x - w * 0.5 + idx as f32 * 24.0).round(),
+                        y: (origin.y - h * 0.5 + idx as f32 * 24.0).round(),
+                        w: w.round(),
+                        h: h.round(),
+                    });
+                    self.selection = Some(Selection::Item(id));
+                    self.save_board();
+                    self.toast(format!("Saved {fname}"));
+                }
+            }
+        }
+    }
+
+    fn ensure_image_texture(&mut self, ctx: &egui::Context, item: &BoardItem) -> Option<TextureHandle> {
+        let id = item.id().to_string();
+        if let Some(tex) = self.textures.get(&id) {
+            return Some(tex.clone());
+        }
+        let path = item.resolved_image_path()?;
+        let dyn_img = image::open(&path).ok()?;
+        let rgba = dyn_img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let tex = ctx.load_texture(format!("hub-img-{id}"), color_img, TextureOptions::LINEAR);
+        self.textures.insert(id, tex.clone());
+        Some(tex)
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
+        let wants_kb = ctx.wants_keyboard_input() || self.inline_edit.is_some();
+        if wants_kb {
+            return;
+        }
+        ctx.input(|i| {
+            if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Z) {
+                if i.modifiers.shift {
+                    self.redo();
+                } else {
+                    self.undo();
+                }
+                return;
+            }
+            if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Y) {
+                self.redo();
+                return;
+            }
+            if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::V) && self.tab == Tab::Canvas {
+                self.paste_from_clipboard(canvas_rect);
+                return;
+            }
+            if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
+                if let Some(Selection::Item(id)) = self.selection.clone() {
+                    self.push_undo();
+                    self.items.retain(|it| it.id() != id);
+                    self.selection = None;
+                    self.save_board();
+                }
+                return;
+            }
+            if i.key_pressed(Key::Escape) || i.key_pressed(Key::Num1) {
+                self.tool = Tool::Select;
+            } else if i.key_pressed(Key::Num2) {
+                self.tool = Tool::Hand;
+            } else if i.key_pressed(Key::Num3) {
+                self.tool = Tool::Rect;
+            } else if i.key_pressed(Key::Num4) {
+                self.tool = Tool::Arrow;
+            } else if i.key_pressed(Key::Num5) {
+                self.tool = Tool::Pen;
+            } else if i.key_pressed(Key::Num6) {
+                self.tool = Tool::Text;
+            } else if i.key_pressed(Key::Num7) {
+                self.tool = Tool::Eraser;
+            } else if i.key_pressed(Key::Num0) {
+                self.fit_view(canvas_rect);
+            }
+        });
+    }
+
+    fn item_bbox(&self, item: &BoardItem) -> Rect {
+        match item {
+            BoardItem::Rect { x1, y1, x2, y2, .. } | BoardItem::Arrow { x1, y1, x2, y2, .. } => {
+                Rect::from_two_pos(Pos2::new(*x1, *y1), Pos2::new(*x2, *y2))
+            }
+            BoardItem::Pen { pts, .. } => {
+                let mut mn = Pos2::new(f32::INFINITY, f32::INFINITY);
+                let mut mx = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for p in pts {
+                    mn.x = mn.x.min(p[0]);
+                    mn.y = mn.y.min(p[1]);
+                    mx.x = mx.x.max(p[0]);
+                    mx.y = mx.y.max(p[1]);
+                }
+                if !mn.x.is_finite() {
+                    Rect::NOTHING
+                } else {
+                    Rect::from_min_max(mn, mx)
+                }
+            }
+            BoardItem::Text { x, y, text, font_size, .. } => {
+                let lines = text.lines().count().max(1) as f32;
+                let max_chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(4).max(4) as f32;
+                Rect::from_min_size(
+                    Pos2::new(*x, *y),
+                    Vec2::new(max_chars * font_size * 0.56, lines * font_size * 1.32),
+                )
+            }
+            BoardItem::Note { x, y, w, text, font_size, .. } => {
+                let chars_per_line = ((*w - 20.0) / (font_size * 0.55)).max(10.0) as usize;
+                let est_lines = text
+                    .lines()
+                    .map(|l| (l.chars().count().max(1) + chars_per_line - 1) / chars_per_line)
+                    .sum::<usize>()
+                    .max(2) as f32;
+                Rect::from_min_size(Pos2::new(*x, *y), Vec2::new(*w, (est_lines * font_size * 1.38 + 20.0).max(52.0)))
+            }
+            BoardItem::Image { x, y, w, h, .. } => Rect::from_min_size(Pos2::new(*x, *y), Vec2::new(*w, *h)),
+        }
+    }
+
+    fn hit_test_item(&self, world_p: Pos2) -> Option<String> {
+        let tol = 8.0 / self.zoom.max(0.4);
+        for item in self.items.iter().rev() {
+            match item {
+                BoardItem::Arrow { x1, y1, x2, y2, .. } => {
+                    if dist_to_segment(world_p, Pos2::new(*x1, *y1), Pos2::new(*x2, *y2)) <= tol {
+                        return Some(item.id().to_string());
+                    }
+                }
+                BoardItem::Pen { pts, .. } => {
+                    for win in pts.windows(2) {
+                        if dist_to_segment(
+                            world_p,
+                            Pos2::new(win[0][0], win[0][1]),
+                            Pos2::new(win[1][0], win[1][1]),
+                        ) <= tol
+                        {
+                            return Some(item.id().to_string());
+                        }
+                    }
+                }
+                BoardItem::Rect { .. } => {
+                    let r = self.item_bbox(item).expand(tol * 0.6);
+                    if r.contains(world_p) {
+                        return Some(item.id().to_string());
+                    }
+                }
+                _ => {
+                    if self.item_bbox(item).expand(tol * 0.5).contains(world_p) {
+                        return Some(item.id().to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn hit_test_handle(&self, world_p: Pos2, item: &BoardItem) -> Option<HandleKind> {
+        let rad = 9.0 / self.zoom.max(0.4);
+        let handles = item_handles(item, self.item_bbox(item));
+        for (kind, pos) in handles {
+            if pos.distance(world_p) <= rad {
+                return Some(kind);
+            }
+        }
+        None
+    }
+
+    fn draw_topbar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("topbar")
+            .exact_height(44.0)
+            .frame(egui::Frame::none().fill(BG_BAR).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::symmetric(12.0, 0.0)))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    // Brand mark
+                    let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                    ui.painter().rect_filled(mark_rect, Rounding::same(5.0), N8N);
+                    ui.painter().text(
+                        mark_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "N",
+                        FontId::proportional(13.0),
+                        Color32::WHITE,
+                    );
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("NUKE").strong().size(14.0).color(TEXT));
+                    ui.add_space(12.0);
+
+                    // Tabs
+                    for (t, label) in [(Tab::Canvas, "Canvas"), (Tab::Table, "Table")] {
+                        let active = self.tab == t;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .size(12.0)
+                                .color(if active { TEXT } else { MUTED }),
+                        )
+                        .fill(if active { BG_NODE } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0, if active { BORDER } else { Color32::TRANSPARENT }))
+                        .rounding(Rounding::same(5.0));
+                        if ui.add(btn).clicked() {
+                            self.tab = t;
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ins_btn = egui::Button::new(
+                            egui::RichText::new("Inspector")
+                                .size(11.5)
+                                .color(if self.show_inspector { TEXT } else { MUTED }),
+                        )
+                        .fill(if self.show_inspector { BG_NODE } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .rounding(Rounding::same(5.0));
+                        if ui.add(ins_btn).clicked() {
+                            self.show_inspector = !self.show_inspector;
+                        }
+
+                        if ui.button("Refresh").clicked() {
+                            self.refresh();
+                        }
+
+                        egui::ComboBox::from_id_salt("refresh_sel")
+                            .width(56.0)
+                            .selected_text(if self.refresh_secs == 0 {
+                                "Off".to_string()
+                            } else {
+                                format!("{}s", self.refresh_secs)
+                            })
+                            .show_ui(ui, |ui| {
+                                for s in [2u64, 5, 10, 0] {
+                                    let lbl = if s == 0 { "Off".to_string() } else { format!("{s}s") };
+                                    ui.selectable_value(&mut self.refresh_secs, s, lbl);
+                                }
+                            });
+
+                        ui.separator();
+                        let s = &self.state;
+                        ui.label(egui::RichText::new(format!("{} procs", s.total_procs)).monospace().size(11.5).color(MUTED));
+                        ui.label(egui::RichText::new(format!("{:.1}/{:.1}G", s.memory.used_gb, s.memory.total_gb)).monospace().size(11.5).color(MUTED));
+                        ui.label(egui::RichText::new(format!("AGY {}", s.agy_count)).monospace().size(11.5).color(AGY));
+                        ui.label(egui::RichText::new(format!("Claude {}", s.claude_count)).monospace().size(11.5).color(CLAUDE));
+                    });
+                });
+            });
+    }
+
+    fn draw_inspector(&mut self, ctx: &egui::Context) {
+        if !self.show_inspector || self.tab != Tab::Canvas {
+            return;
+        }
+        egui::SidePanel::right("inspector")
+            .resizable(true)
+            .default_width(300.0)
+            .width_range(240.0..=520.0)
+            .frame(egui::Frame::none().fill(BG_BAR).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::same(12.0)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let Some(sel) = self.selection.clone() else {
+                        ui.label(egui::RichText::new("Inspector").strong().size(13.0).color(TEXT));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Click any node or drawing to inspect or edit it.").size(12.0).color(DIM));
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Shortcuts").size(11.0).color(DIM));
+                        for (k, v) in [
+                            ("1", "Select / Move"),
+                            ("2", "Pan (Hand)"),
+                            ("3", "Rectangle"),
+                            ("4", "Arrow"),
+                            ("5", "Freehand Pen"),
+                            ("6", "Text"),
+                            ("7", "Eraser"),
+                            ("0", "Fit view"),
+                            ("Ctrl+V", "Paste text / image"),
+                            ("Ctrl+Z", "Undo"),
+                            ("Del", "Delete selected"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(k).monospace().size(11.0).color(N8N));
+                                ui.label(egui::RichText::new(v).size(11.5).color(MUTED));
+                            });
+                        }
+                        return;
+                    };
+
+                    match sel {
+                        Selection::Node(nid) => self.draw_node_inspector(ui, &nid),
+                        Selection::Item(iid) => self.draw_item_inspector(ui, &iid),
+                    }
+                });
+            });
+    }
+
+    fn draw_node_inspector(&self, ui: &mut Ui, nid: &str) {
+        let Some(node) = self.graph_nodes.iter().find(|n| n.id == nid) else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(node.badge).monospace().size(11.0).color(node.accent));
+            ui.label(egui::RichText::new(&node.title).strong().size(13.5).color(TEXT));
+        });
+        ui.separator();
+        ui.add_space(4.0);
+
+        match &node.kind {
+            NodeKind::Root => {
+                let s = &self.state;
+                kv_row(ui, "Host", &s.hostname);
+                kv_row(ui, "Load", &format!("{:.2} / {:.2} / {:.2}", s.loadavg[0], s.loadavg[1], s.loadavg[2]));
+                kv_row(ui, "RAM", &format!("{:.1} / {:.1}G ({:.1}%)", s.memory.used_gb, s.memory.total_gb, s.memory.pct));
+                kv_row(ui, "Cores", &s.cpu_count.to_string());
+                kv_row(ui, "Claude", &s.claude_count.to_string());
+                kv_row(ui, "AGY", &format!("{} ({} sub, {} cli, {} ide)", s.agy_count, s.agy_managed_count, s.agy_cli_count, s.agy_ide_count));
+            }
+            NodeKind::Claude(ci) => {
+                if let Some(c) = self.state.claudes.get(*ci) {
+                    kv_row(ui, "PID", &c.pid.to_string());
+                    kv_row(ui, "PPID", &c.ppid.to_string());
+                    kv_row(ui, "CPU/RAM", &format!("{:.1}% / {:.1} MB", c.cpu_pct, c.mem_mb));
+                    kv_row(ui, "Uptime", &c.uptime);
+                    kv_row(ui, "Terminal", &c.terminal);
+                    kv_row(ui, "CWD", &c.cwd);
+                    kv_row(ui, "AGYs", &c.agys.len().to_string());
+                    ui.add_space(8.0);
+                    section_box(ui, "Prompt", &c.session.last_prompt);
+                    ui.add_space(8.0);
+                    let lbl = if c.session.last_ago.is_empty() {
+                        "Latest".to_string()
+                    } else {
+                        format!("Latest ({})", c.session.last_ago)
+                    };
+                    section_box(ui, &lbl, &c.session.latest_action);
+                    if !c.session.recent_actions.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("RECENT").size(10.0).color(DIM));
+                        for act in &c.session.recent_actions {
+                            egui::Frame::none()
+                                .fill(BG_INPUT)
+                                .stroke(Stroke::new(1.0, BORDER))
+                                .rounding(Rounding::same(4.0))
+                                .inner_margin(egui::Margin::symmetric(7.0, 5.0))
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new(&act.name).monospace().size(10.5).color(CLAUDE));
+                                    ui.label(egui::RichText::new(&act.text).monospace().size(10.5).color(TEXT));
+                                });
+                            ui.add_space(3.0);
+                        }
+                    }
+                }
+            }
+            NodeKind::AgySub(ci, ai) => {
+                if let Some(a) = self.state.claudes.get(*ci).and_then(|c| c.agys.get(*ai)) {
+                    draw_agy_details(ui, a);
+                }
+            }
+            NodeKind::AgyOrphan(oi) => {
+                if let Some(a) = self.state.orphan_agys.get(*oi) {
+                    draw_agy_details(ui, a);
+                }
+            }
+            NodeKind::Children(ci) => {
+                if let Some(c) = self.state.claudes.get(*ci) {
+                    for ch in &c.other_children {
+                        egui::Frame::none()
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .rounding(Rounding::same(4.0))
+                            .inner_margin(egui::Margin::symmetric(7.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(format!("{} · {}", ch.pid, ch.comm)).monospace().size(10.5).color(CLAUDE));
+                                ui.label(egui::RichText::new(&ch.label).monospace().size(11.0).color(TEXT));
+                            });
+                        ui.add_space(4.0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_item_inspector(&mut self, ui: &mut Ui, iid: &str) {
+        let Some(idx) = self.items.iter().position(|it| it.id() == iid) else {
+            return;
+        };
+        let mut changed = false;
+        let kind = self.items[idx].kind_label();
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(kind).strong().size(13.5).color(TEXT));
+        });
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Color swatches
+        if self.items[idx].color_hex().is_some() {
+            ui.label(egui::RichText::new("COLOR").size(10.0).color(DIM));
+            ui.horizontal(|ui| {
+                let current = self.items[idx].color_hex().unwrap_or(PALETTE[0]).to_string();
+                for hex in PALETTE {
+                    let c = parse_hex(hex);
+                    let active = current.eq_ignore_ascii_case(hex);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                    ui.painter().circle_filled(r.center(), 8.0, c);
+                    if active {
+                        ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(1.5, Color32::WHITE));
+                    }
+                    if resp.clicked() {
+                        self.push_undo();
+                        self.items[idx].set_color(hex);
+                        self.color_hex = hex.to_string();
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
+
+        // Type-specific flexible properties
+        match &mut self.items[idx] {
+            BoardItem::Rect { x1, y1, x2, y2, stroke_width, fill_alpha, label, .. } => {
+                ui.label(egui::RichText::new("LABEL").size(10.0).color(DIM));
+                if ui.text_edit_singleline(label).changed() {
+                    changed = true;
+                }
+                ui.add_space(6.0);
+                if ui.add(egui::Slider::new(stroke_width, 1.0..=8.0).text("Stroke")).changed() {
+                    changed = true;
+                }
+                if ui.add(egui::Slider::new(fill_alpha, 0.0..=0.6).text("Fill")).changed() {
+                    changed = true;
+                }
+                ui.add_space(6.0);
+                let mut w = (*x2 - *x1).abs();
+                let mut h = (*y2 - *y1).abs();
+                ui.horizontal(|ui| {
+                    ui.label("W");
+                    if ui.add(egui::DragValue::new(&mut w).range(20.0..=2000.0)).changed() {
+                        *x2 = *x1 + w;
+                        changed = true;
+                    }
+                    ui.label("H");
+                    if ui.add(egui::DragValue::new(&mut h).range(20.0..=2000.0)).changed() {
+                        *y2 = *y1 + h;
+                        changed = true;
+                    }
+                });
+            }
+            BoardItem::Arrow { stroke_width, .. } | BoardItem::Pen { stroke_width, .. } => {
+                if ui.add(egui::Slider::new(stroke_width, 1.0..=10.0).text("Stroke")).changed() {
+                    changed = true;
+                }
+            }
+            BoardItem::Text { text, font_size, .. } => {
+                ui.label(egui::RichText::new("TEXT").size(10.0).color(DIM));
+                if ui.add(egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY)).changed() {
+                    changed = true;
+                }
+                ui.add_space(6.0);
+                if ui.add(egui::Slider::new(font_size, 10.0..=48.0).text("Size")).changed() {
+                    changed = true;
+                }
+            }
+            BoardItem::Note { text, w, font_size, .. } => {
+                ui.label(egui::RichText::new("NOTE").size(10.0).color(DIM));
+                if ui.add(egui::TextEdit::multiline(text).desired_rows(5).desired_width(f32::INFINITY)).changed() {
+                    changed = true;
+                }
+                ui.add_space(6.0);
+                if ui.add(egui::Slider::new(w, 120.0..=640.0).text("Width")).changed() {
+                    changed = true;
+                }
+                if ui.add(egui::Slider::new(font_size, 10.0..=28.0).text("Font")).changed() {
+                    changed = true;
+                }
+            }
+            BoardItem::Image { w, h, filename, .. } => {
+                kv_row(ui, "File", filename);
+                let ratio = (*h / (*w).max(1.0)).max(0.05);
+                if ui.add(egui::Slider::new(w, 60.0..=1400.0).text("Width")).changed() {
+                    *h = (*w * ratio).round();
+                    changed = true;
+                }
+            }
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Layer / duplicate / delete actions
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Front").clicked() {
+                self.push_undo();
+                let it = self.items.remove(idx);
+                self.items.push(it);
+                changed = true;
+            }
+            if ui.button("Back").clicked() {
+                self.push_undo();
+                let it = self.items.remove(idx);
+                self.items.insert(0, it);
+                changed = true;
+            }
+            if ui.button("Duplicate").clicked() {
+                self.push_undo();
+                let mut copy = self.items[idx].clone();
+                let nid = board::new_id("dup");
+                copy.set_id(nid.clone());
+                copy.translate(20.0, 20.0);
+                self.items.push(copy);
+                self.selection = Some(Selection::Item(nid));
+                changed = true;
+            }
+            if ui
+                .add(egui::Button::new(egui::RichText::new("Delete").color(N8N)))
+                .clicked()
+            {
+                self.push_undo();
+                self.items.remove(idx);
+                self.selection = None;
+                changed = true;
+            }
+        });
+
+        if changed {
+            self.save_board();
+        }
+    }
+
+    fn draw_canvas(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG_CANVAS))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                if !self.initialized_fit {
+                    self.initialized_fit = true;
+                    self.fit_view(rect);
+                }
+
+                self.handle_shortcuts(ctx, rect);
+                self.handle_dropped_files(ctx, rect);
+
+                // Allocate full canvas interaction area
+                let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+                let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                if let Some(pp) = pointer_pos {
+                    if rect.contains(pp) {
+                        self.last_pointer_world = Some(self.screen_to_world(rect, pp));
+                    }
+                }
+
+                // Zoom with scroll wheel (cursor-centered)
+                if resp.hovered() {
+                    let scroll = ctx.input(|i| i.raw_scroll_delta.y);
+                    if scroll.abs() > 0.1 {
+                        let factor = if scroll > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                        let nz = (self.zoom * factor).clamp(0.28, 2.5);
+                        if let Some(mp) = pointer_pos {
+                            let local = mp - rect.min;
+                            self.pan = local - (local - self.pan) * (nz / self.zoom);
+                        }
+                        self.zoom = nz;
+                    }
+                }
+
+                // Pointer interactions
+                self.handle_canvas_pointer(ctx, ui, rect, &resp);
+
+                let painter = ui.painter_at(rect);
+
+                // 1. Dot grid
+                let step = (22.0 * self.zoom).max(10.0);
+                let ox = ((self.pan.x % step) + step) % step;
+                let oy = ((self.pan.y % step) + step) % step;
+                let mut y = rect.top() + oy;
+                while y < rect.bottom() {
+                    let mut x = rect.left() + ox;
+                    while x < rect.right() {
+                        painter.circle_filled(Pos2::new(x, y), 1.0, DOT_COLOR);
+                        x += step;
+                    }
+                    y += step;
+                }
+
+                // 2. Rectangles underneath nodes (for grouping)
+                for item in &self.items.clone() {
+                    if matches!(item, BoardItem::Rect { .. }) {
+                        self.paint_item(ctx, &painter, rect, item);
+                    }
+                }
+
+                // 3. Process edges & nodes
+                self.paint_edges(&painter, rect);
+                self.paint_nodes(&painter, rect);
+
+                // 4. Foreground drawings (images, notes, arrows, pen, text)
+                for item in &self.items.clone() {
+                    if !matches!(item, BoardItem::Rect { .. }) {
+                        self.paint_item(ctx, &painter, rect, item);
+                    }
+                }
+
+                // 5. Selection box + resize/endpoint handles
+                if let Some(Selection::Item(sid)) = &self.selection.clone() {
+                    if let Some(item) = self.items.iter().find(|it| it.id() == sid) {
+                        self.paint_selection_overlay(&painter, rect, item);
+                    }
+                }
+
+                // 6. Inline text / note editor overlay
+                self.draw_inline_editor(ui, rect);
+
+                // 7. Floating Excalidraw toolbar (top-center)
+                self.draw_floating_toolbar(ui, rect);
+
+                // 8. Floating zoom/fit controls (bottom-left)
+                self.draw_zoom_controls(ui, rect);
+
+                // 9. Minimal toast (bottom-right)
+                if let Some((msg, until)) = &self.clipboard_note_toast {
+                    if Instant::now() < *until {
+                        let p = Pos2::new(rect.right() - 14.0, rect.bottom() - 14.0);
+                        let g = painter.layout_no_wrap(msg.clone(), FontId::monospace(11.0), MUTED);
+                        let tr = Rect::from_min_size(
+                            Pos2::new(p.x - g.size().x - 16.0, p.y - g.size().y - 10.0),
+                            g.size() + Vec2::new(16.0, 10.0),
+                        );
+                        painter.rect_filled(tr, Rounding::same(5.0), BG_BAR);
+                        painter.rect_stroke(tr, Rounding::same(5.0), Stroke::new(1.0, BORDER));
+                        painter.galley(tr.min + Vec2::new(8.0, 5.0), g, MUTED);
+                    } else {
+                        self.clipboard_note_toast = None;
+                    }
+                }
+            });
+    }
+
+    fn handle_canvas_pointer(&mut self, ctx: &egui::Context, _ui: &Ui, rect: Rect, resp: &egui::Response) {
+        let mid_down = ctx.input(|i| i.pointer.middle_down());
+        let primary_pressed = resp.drag_started_by(egui::PointerButton::Primary)
+            || (resp.hovered() && ctx.input(|i| i.pointer.primary_pressed()));
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let primary_released = ctx.input(|i| i.pointer.primary_released());
+        let double_clicked = resp.double_clicked();
+
+        // Update cursor shape
+        if resp.hovered() {
+            let cur = match self.tool {
+                Tool::Select => CursorIcon::Default,
+                Tool::Hand => CursorIcon::Grab,
+                Tool::Rect | Tool::Arrow | Tool::Pen => CursorIcon::Crosshair,
+                Tool::Text => CursorIcon::Text,
+                Tool::Eraser => CursorIcon::NotAllowed,
+            };
+            ctx.set_cursor_icon(cur);
+        }
+
+        // Middle mouse drag always pans
+        if mid_down {
+            let delta = ctx.input(|i| i.pointer.delta());
+            self.pan += delta;
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+            return;
+        }
+
+        // Double click to inline-edit Text, Note, or Rect label
+        if double_clicked && self.tool == Tool::Select {
+            if let Some(sp) = resp.interact_pointer_pos() {
+                let wp = self.screen_to_world(rect, sp);
+                if let Some(iid) = self.hit_test_item(wp) {
+                    if let Some(item) = self.items.iter().find(|it| it.id() == iid) {
+                        match item {
+                            BoardItem::Text { text, .. } => {
+                                self.inline_edit = Some(InlineEdit {
+                                    item_id: iid,
+                                    buffer: text.clone(),
+                                    just_opened: true,
+                                    is_new_text: false,
+                                    multiline: false,
+                                });
+                            }
+                            BoardItem::Note { text, .. } => {
+                                self.inline_edit = Some(InlineEdit {
+                                    item_id: iid,
+                                    buffer: text.clone(),
+                                    just_opened: true,
+                                    is_new_text: false,
+                                    multiline: true,
+                                });
+                            }
+                            BoardItem::Rect { label, .. } => {
+                                self.inline_edit = Some(InlineEdit {
+                                    item_id: iid,
+                                    buffer: label.clone(),
+                                    just_opened: true,
+                                    is_new_text: false,
+                                    multiline: false,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if primary_pressed && self.drag.is_none() && self.inline_edit.is_none() {
+            let Some(sp) = ctx.input(|i| i.pointer.press_origin()) else {
+                return;
+            };
+            if !rect.contains(sp) {
+                return;
+            }
+            let wp = self.screen_to_world(rect, sp);
+
+            match self.tool {
+                Tool::Hand => {
+                    self.drag = Some(DragMode::Pan);
+                }
+                Tool::Eraser => {
+                    let mut changed = false;
+                    if let Some(iid) = self.hit_test_item(wp) {
+                        self.push_undo();
+                        self.items.retain(|it| it.id() != iid);
+                        if matches!(&self.selection, Some(Selection::Item(s)) if s == &iid) {
+                            self.selection = None;
+                        }
+                        self.save_board();
+                        changed = true;
+                    }
+                    self.drag = Some(DragMode::Erase { changed });
+                }
+                Tool::Text => {
+                    self.push_undo();
+                    let id = board::new_id("txt");
+                    self.items.push(BoardItem::Text {
+                        id: id.clone(),
+                        x: wp.x,
+                        y: wp.y,
+                        text: String::new(),
+                        color: self.color_hex.clone(),
+                        font_size: 15.0,
+                    });
+                    self.selection = Some(Selection::Item(id.clone()));
+                    self.inline_edit = Some(InlineEdit {
+                        item_id: id,
+                        buffer: String::new(),
+                        just_opened: true,
+                        is_new_text: true,
+                        multiline: false,
+                    });
+                }
+                Tool::Rect => {
+                    self.push_undo();
+                    let id = board::new_id("rect");
+                    self.items.push(BoardItem::Rect {
+                        id: id.clone(),
+                        x1: wp.x,
+                        y1: wp.y,
+                        x2: wp.x,
+                        y2: wp.y,
+                        color: self.color_hex.clone(),
+                        stroke_width: self.stroke_width,
+                        fill_alpha: 0.10,
+                        label: String::new(),
+                    });
+                    self.selection = Some(Selection::Item(id.clone()));
+                    self.drag = Some(DragMode::DrawNew { id });
+                }
+                Tool::Arrow => {
+                    self.push_undo();
+                    let id = board::new_id("arr");
+                    self.items.push(BoardItem::Arrow {
+                        id: id.clone(),
+                        x1: wp.x,
+                        y1: wp.y,
+                        x2: wp.x,
+                        y2: wp.y,
+                        color: self.color_hex.clone(),
+                        stroke_width: self.stroke_width,
+                    });
+                    self.selection = Some(Selection::Item(id.clone()));
+                    self.drag = Some(DragMode::DrawNew { id });
+                }
+                Tool::Pen => {
+                    self.push_undo();
+                    let id = board::new_id("pen");
+                    self.items.push(BoardItem::Pen {
+                        id: id.clone(),
+                        pts: vec![[wp.x, wp.y]],
+                        color: self.color_hex.clone(),
+                        stroke_width: self.stroke_width,
+                    });
+                    self.selection = Some(Selection::Item(id.clone()));
+                    self.drag = Some(DragMode::DrawNew { id });
+                }
+                Tool::Select => {
+                    // 1. Check resize/endpoint handles on currently selected item first
+                    if let Some(Selection::Item(sid)) = self.selection.clone() {
+                        if let Some(item) = self.items.iter().find(|it| it.id() == sid) {
+                            if let Some(hk) = self.hit_test_handle(wp, item) {
+                                self.drag = Some(DragMode::Handle {
+                                    id: sid,
+                                    handle: hk,
+                                    orig_snapshot: self.items.clone(),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    // 2. Check foreground items (notes, images, arrows, pen, text)
+                    if let Some(iid) = self.hit_test_item_excluding_rect(wp) {
+                        self.selection = Some(Selection::Item(iid.clone()));
+                        self.drag = Some(DragMode::Item {
+                            id: iid,
+                            start_world: wp,
+                            orig_snapshot: self.items.clone(),
+                            last_world: wp,
+                        });
+                        return;
+                    }
+                    // 3. Check process nodes
+                    if let Some(nid) = self.hit_test_node(wp) {
+                        let orig = self.node_positions[&nid];
+                        self.selection = Some(Selection::Node(nid.clone()));
+                        self.drag = Some(DragMode::Node {
+                            id: nid,
+                            start_world: wp,
+                            orig,
+                        });
+                        return;
+                    }
+                    // 4. Check background Rects
+                    if let Some(iid) = self.hit_test_item(wp) {
+                        self.selection = Some(Selection::Item(iid.clone()));
+                        self.drag = Some(DragMode::Item {
+                            id: iid,
+                            start_world: wp,
+                            orig_snapshot: self.items.clone(),
+                            last_world: wp,
+                        });
+                        return;
+                    }
+                    // 5. Empty canvas → pan & clear selection
+                    self.selection = None;
+                    self.drag = Some(DragMode::Pan);
+                }
+            }
+        }
+
+        // Ongoing drag update
+        if primary_down {
+            if let (Some(drag), Some(sp)) = (self.drag.clone(), ctx.input(|i| i.pointer.latest_pos())) {
+                let wp = self.screen_to_world(rect, sp);
+                match drag {
+                    DragMode::Pan => {
+                        let d = ctx.input(|i| i.pointer.delta());
+                        self.pan += d;
+                        ctx.set_cursor_icon(CursorIcon::Grabbing);
+                    }
+                    DragMode::Node { id, start_world, orig } => {
+                        let delta = wp - start_world;
+                        self.node_positions.insert(id, orig + delta);
+                    }
+                    DragMode::Item { id, start_world, orig_snapshot, last_world } => {
+                        let delta = wp - last_world;
+                        if let Some(it) = self.items.iter_mut().find(|x| x.id() == id) {
+                            it.translate(delta.x, delta.y);
+                        }
+                        self.drag = Some(DragMode::Item {
+                            id,
+                            start_world,
+                            orig_snapshot,
+                            last_world: wp,
+                        });
+                    }
+                    DragMode::Handle { id, handle, orig_snapshot } => {
+                        if let Some(it) = self.items.iter_mut().find(|x| x.id() == id) {
+                            apply_handle_drag(it, handle, wp);
+                        }
+                        self.drag = Some(DragMode::Handle { id, handle, orig_snapshot });
+                    }
+                    DragMode::DrawNew { id } => {
+                        if let Some(it) = self.items.iter_mut().find(|x| x.id() == id) {
+                            match it {
+                                BoardItem::Rect { x2, y2, .. } | BoardItem::Arrow { x2, y2, .. } => {
+                                    *x2 = wp.x;
+                                    *y2 = wp.y;
+                                }
+                                BoardItem::Pen { pts, .. } => {
+                                    let should_push = pts
+                                        .last()
+                                        .is_none_or(|p| (p[0] - wp.x).hypot(p[1] - wp.y) > 2.5 / self.zoom.max(0.4));
+                                    if should_push {
+                                        pts.push([wp.x, wp.y]);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    DragMode::Erase { mut changed } => {
+                        if let Some(iid) = self.hit_test_item(wp) {
+                            if !changed {
+                                self.push_undo();
+                            }
+                            self.items.retain(|it| it.id() != iid);
+                            changed = true;
+                            self.drag = Some(DragMode::Erase { changed });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Release
+        if primary_released {
+            if let Some(drag) = self.drag.take() {
+                match drag {
+                    DragMode::Item { orig_snapshot, start_world, last_world, .. } => {
+                        if start_world.distance(last_world) > 1.5 {
+                            self.undo_stack.push(orig_snapshot);
+                            self.redo_stack.clear();
+                            self.save_board();
+                        }
+                    }
+                    DragMode::Handle { orig_snapshot, .. } => {
+                        self.undo_stack.push(orig_snapshot);
+                        self.redo_stack.clear();
+                        self.save_board();
+                    }
+                    DragMode::DrawNew { id } => {
+                        let tiny = self.items.iter().find(|it| it.id() == id).is_some_and(|it| match it {
+                            BoardItem::Rect { x1, y1, x2, y2, .. } | BoardItem::Arrow { x1, y1, x2, y2, .. } => {
+                                (*x2 - *x1).hypot(*y2 - *y1) < 6.0
+                            }
+                            BoardItem::Pen { pts, .. } => pts.len() < 2,
+                            _ => false,
+                        });
+                        if tiny {
+                            self.items.retain(|it| it.id() != id);
+                            self.undo_stack.pop();
+                            self.selection = None;
+                        } else {
+                            self.save_board();
+                        }
+                    }
+                    DragMode::Erase { changed } => {
+                        if changed {
+                            self.save_board();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn hit_test_item_excluding_rect(&self, world_p: Pos2) -> Option<String> {
+        let tol = 8.0 / self.zoom.max(0.4);
+        for item in self.items.iter().rev() {
+            if matches!(item, BoardItem::Rect { .. }) {
+                continue;
+            }
+            match item {
+                BoardItem::Arrow { x1, y1, x2, y2, .. } => {
+                    if dist_to_segment(world_p, Pos2::new(*x1, *y1), Pos2::new(*x2, *y2)) <= tol {
+                        return Some(item.id().to_string());
+                    }
+                }
+                BoardItem::Pen { pts, .. } => {
+                    for win in pts.windows(2) {
+                        if dist_to_segment(
+                            world_p,
+                            Pos2::new(win[0][0], win[0][1]),
+                            Pos2::new(win[1][0], win[1][1]),
+                        ) <= tol
+                        {
+                            return Some(item.id().to_string());
+                        }
+                    }
+                }
+                _ => {
+                    if self.item_bbox(item).expand(tol * 0.5).contains(world_p) {
+                        return Some(item.id().to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn hit_test_node(&self, world_p: Pos2) -> Option<String> {
+        for n in self.graph_nodes.iter().rev() {
+            if let Some(p) = self.node_positions.get(&n.id) {
+                let r = Rect::from_min_size(*p, n.size);
+                if r.contains(world_p) {
+                    return Some(n.id.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn paint_edges(&self, painter: &Painter, canvas_rect: Rect) {
+        let sel_node = match &self.selection {
+            Some(Selection::Node(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        for e in &self.graph_edges {
+            let (Some(fn_), Some(tn)) = (
+                self.graph_nodes.iter().find(|n| n.id == e.from),
+                self.graph_nodes.iter().find(|n| n.id == e.to),
+            ) else {
+                continue;
+            };
+            let (Some(fp), Some(tp)) = (self.node_positions.get(&e.from), self.node_positions.get(&e.to)) else {
+                continue;
+            };
+            let p0 = self.world_to_screen(canvas_rect, Pos2::new(fp.x + fn_.size.x, fp.y + fn_.size.y * 0.5));
+            let p3 = self.world_to_screen(canvas_rect, Pos2::new(tp.x, tp.y + tn.size.y * 0.5));
+            let dx = ((p3.x - p0.x).abs() * 0.5).max(50.0 * self.zoom);
+            let p1 = Pos2::new(p0.x + dx, p0.y);
+            let p2 = Pos2::new(p3.x - dx, p3.y);
+
+            let active = sel_node.is_some_and(|s| s == e.from || s == e.to);
+            let color = if active { N8N } else { e.color };
+            let width = if active { 2.3 } else { 1.75 };
+
+            let bez = egui::epaint::CubicBezierShape::from_points_stroke(
+                [p0, p1, p2, p3],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(width, color),
+            );
+            let mid = bez.sample(0.5);
+            if e.dashed && !active {
+                let pts = bez.flatten(Some(2.0));
+                let mut draw_on = true;
+                let mut acc = 0.0;
+                for w in pts.windows(2) {
+                    let seg = w[0].distance(w[1]);
+                    if draw_on {
+                        painter.line_segment([w[0], w[1]], Stroke::new(width, color));
+                    }
+                    acc += seg;
+                    if acc >= 5.0 {
+                        draw_on = !draw_on;
+                        acc = 0.0;
+                    }
+                }
+            } else {
+                painter.add(Shape::CubicBezier(bez));
+            }
+
+            if !e.label.is_empty() && self.zoom > 0.45 {
+                let g = painter.layout_no_wrap(e.label.to_string(), FontId::monospace((9.5 * self.zoom).max(8.0)), MUTED);
+                let lr = Rect::from_center_size(mid, g.size() + Vec2::new(10.0, 5.0));
+                painter.rect_filled(lr, Rounding::same(4.0), BG_CANVAS);
+                painter.rect_stroke(lr, Rounding::same(4.0), Stroke::new(1.0, BORDER));
+                painter.galley(lr.min + Vec2::new(5.0, 2.5), g, MUTED);
+            }
+        }
+    }
+
+    fn paint_nodes(&self, painter: &Painter, canvas_rect: Rect) {
+        let sel_node = match &self.selection {
+            Some(Selection::Node(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        for n in &self.graph_nodes {
+            let Some(wp) = self.node_positions.get(&n.id) else {
+                continue;
+            };
+            let min = self.world_to_screen(canvas_rect, *wp);
+            let sz = n.size * self.zoom;
+            let nr = Rect::from_min_size(min, sz);
+            if !nr.intersects(canvas_rect) {
+                continue;
+            }
+            let selected = sel_node == Some(n.id.as_str());
+            let rounding = Rounding::same(8.0 * self.zoom);
+
+            painter.rect_filled(nr, rounding, BG_NODE);
+            let border_col = if selected { N8N } else { BORDER };
+            let border_w = if selected { 2.0 } else { 1.3 };
+            painter.rect_stroke(nr, rounding, Stroke::new(border_w, border_col));
+
+            // Icon tile
+            let ico_sz = 30.0 * self.zoom;
+            let ico_r = Rect::from_min_size(
+                Pos2::new(nr.left() + 10.0 * self.zoom, nr.top() + 10.0 * self.zoom),
+                Vec2::splat(ico_sz),
+            );
+            let tint = Color32::from_rgba_unmultiplied(n.accent.r(), n.accent.g(), n.accent.b(), 38);
+            painter.rect_filled(ico_r, Rounding::same(5.0 * self.zoom), tint);
+            painter.text(
+                ico_r.center(),
+                Align2::CENTER_CENTER,
+                n.badge,
+                FontId::monospace((10.5 * self.zoom).max(7.0)),
+                n.accent,
+            );
+
+            // Title & subtitle
+            let tx = ico_r.right() + 9.0 * self.zoom;
+            let max_w = nr.right() - tx - 18.0 * self.zoom;
+            if max_w > 24.0 {
+                let title_t = ellipsize(&n.title, (max_w / (6.8 * self.zoom)).max(6.0) as usize);
+                painter.text(
+                    Pos2::new(tx, nr.top() + 11.0 * self.zoom),
+                    Align2::LEFT_TOP,
+                    title_t,
+                    FontId::proportional((12.5 * self.zoom).max(8.0)),
+                    TEXT,
+                );
+                let sub_t = ellipsize(&n.sub, (max_w / (6.2 * self.zoom)).max(6.0) as usize);
+                painter.text(
+                    Pos2::new(tx, nr.top() + 28.0 * self.zoom),
+                    Align2::LEFT_TOP,
+                    sub_t,
+                    FontId::monospace((10.5 * self.zoom).max(7.0)),
+                    MUTED,
+                );
+            }
+
+            // Green status dot
+            painter.circle_filled(
+                Pos2::new(nr.right() - 12.0 * self.zoom, nr.top() + 24.0 * self.zoom),
+                3.0 * self.zoom,
+                OK,
+            );
+
+            // Footer task line
+            if !n.foot.is_empty() && n.size.y >= 72.0 {
+                let fy = nr.bottom() - 23.0 * self.zoom;
+                painter.line_segment(
+                    [Pos2::new(nr.left(), fy), Pos2::new(nr.right(), fy)],
+                    Stroke::new(1.0, Color32::from_rgb(0x37, 0x39, 0x3e)),
+                );
+                let max_ch = ((nr.width() - 20.0 * self.zoom) / (6.0 * self.zoom)).max(8.0) as usize;
+                let foot_t = ellipsize(&n.foot, max_ch);
+                painter.text(
+                    Pos2::new(nr.left() + 10.0 * self.zoom, fy + 5.0 * self.zoom),
+                    Align2::LEFT_TOP,
+                    foot_t,
+                    FontId::monospace((10.0 * self.zoom).max(7.0)),
+                    Color32::from_rgb(0xb5, 0xba, 0xc0),
+                );
+            }
+
+            // Ports
+            let pr = (4.5 * self.zoom).max(3.0);
+            if n.has_in {
+                let pc = Pos2::new(nr.left(), nr.center().y);
+                painter.circle_filled(pc, pr, BG_BAR);
+                painter.circle_stroke(pc, pr, Stroke::new(1.5, if n.accent == AGY { AGY } else { BORDER_STRONG }));
+            }
+            if n.has_out {
+                let pc = Pos2::new(nr.right(), nr.center().y);
+                painter.circle_filled(pc, pr, BG_BAR);
+                painter.circle_stroke(pc, pr, Stroke::new(1.5, if n.accent == CLAUDE { CLAUDE } else { BORDER_STRONG }));
+            }
+        }
+    }
+
+    fn paint_item(&mut self, ctx: &egui::Context, painter: &Painter, canvas_rect: Rect, item: &BoardItem) {
+        let editing_this = self.inline_edit.as_ref().is_some_and(|e| e.item_id == item.id());
+
+        match item {
+            BoardItem::Rect { x1, y1, x2, y2, color, stroke_width, fill_alpha, label, .. } => {
+                let wr = Rect::from_two_pos(Pos2::new(*x1, *y1), Pos2::new(*x2, *y2));
+                let sr = Rect::from_min_max(
+                    self.world_to_screen(canvas_rect, wr.min),
+                    self.world_to_screen(canvas_rect, wr.max),
+                );
+                let c = parse_hex(color);
+                let fill = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (*fill_alpha * 255.0) as u8);
+                painter.rect_filled(sr, Rounding::same(8.0 * self.zoom), fill);
+                painter.rect_stroke(sr, Rounding::same(8.0 * self.zoom), Stroke::new((*stroke_width * self.zoom).max(1.0), c));
+                if !label.is_empty() && !editing_this {
+                    painter.text(
+                        Pos2::new(sr.left() + 8.0 * self.zoom, sr.top() + 6.0 * self.zoom),
+                        Align2::LEFT_TOP,
+                        label,
+                        FontId::proportional((12.5 * self.zoom).max(8.0)),
+                        c,
+                    );
+                }
+            }
+            BoardItem::Arrow { x1, y1, x2, y2, color, stroke_width, .. } => {
+                let p1 = self.world_to_screen(canvas_rect, Pos2::new(*x1, *y1));
+                let p2 = self.world_to_screen(canvas_rect, Pos2::new(*x2, *y2));
+                let c = parse_hex(color);
+                let sw = (*stroke_width * self.zoom).max(1.2);
+                painter.line_segment([p1, p2], Stroke::new(sw, c));
+                let dir = p2 - p1;
+                let len = dir.length();
+                if len > 4.0 {
+                    let u = dir / len;
+                    let n = Vec2::new(-u.y, u.x);
+                    let ah = 10.0 * self.zoom.max(0.6);
+                    painter.line_segment([p2, p2 - u * ah + n * (ah * 0.45)], Stroke::new(sw, c));
+                    painter.line_segment([p2, p2 - u * ah - n * (ah * 0.45)], Stroke::new(sw, c));
+                }
+            }
+            BoardItem::Pen { pts, color, stroke_width, .. } => {
+                if pts.len() < 2 {
+                    return;
+                }
+                let spts: Vec<Pos2> = pts
+                    .iter()
+                    .map(|p| self.world_to_screen(canvas_rect, Pos2::new(p[0], p[1])))
+                    .collect();
+                painter.add(Shape::line(spts, Stroke::new((*stroke_width * self.zoom).max(1.2), parse_hex(color))));
+            }
+            BoardItem::Text { x, y, text, color, font_size, .. } => {
+                if editing_this || text.is_empty() {
+                    return;
+                }
+                let sp = self.world_to_screen(canvas_rect, Pos2::new(*x, *y));
+                let c = if color.eq_ignore_ascii_case("#9aa0a6") { TEXT } else { parse_hex(color) };
+                painter.text(
+                    sp,
+                    Align2::LEFT_TOP,
+                    text,
+                    FontId::proportional((*font_size * self.zoom).max(8.0)),
+                    c,
+                );
+            }
+            BoardItem::Note { w, text, color, font_size, .. } => {
+                if editing_this {
+                    return;
+                }
+                let wr = self.item_bbox(item);
+                let sr = Rect::from_min_max(
+                    self.world_to_screen(canvas_rect, wr.min),
+                    self.world_to_screen(canvas_rect, wr.max),
+                );
+                let bc = if color.eq_ignore_ascii_case("#9aa0a6") { BORDER } else { parse_hex(color) };
+                painter.rect_filled(sr, Rounding::same(6.0 * self.zoom), BG_NODE);
+                painter.rect_stroke(sr, Rounding::same(6.0 * self.zoom), Stroke::new(1.4, bc));
+                let g = painter.layout(
+                    text.clone(),
+                    FontId::proportional((*font_size * self.zoom).max(8.0)),
+                    TEXT,
+                    (*w - 18.0) * self.zoom,
+                );
+                painter.galley(sr.min + Vec2::splat(9.0 * self.zoom), g, TEXT);
+            }
+            BoardItem::Image { x, y, w, h, .. } => {
+                let wr = Rect::from_min_size(Pos2::new(*x, *y), Vec2::new(*w, *h));
+                let sr = Rect::from_min_max(
+                    self.world_to_screen(canvas_rect, wr.min),
+                    self.world_to_screen(canvas_rect, wr.max),
+                );
+                painter.rect_filled(sr, Rounding::same(6.0 * self.zoom), BG_NODE);
+                if let Some(tex) = self.ensure_image_texture(ctx, item) {
+                    painter.image(
+                        tex.id(),
+                        sr.shrink(1.5),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                painter.rect_stroke(sr, Rounding::same(6.0 * self.zoom), Stroke::new(1.3, BORDER));
+            }
+        }
+    }
+
+    fn paint_selection_overlay(&self, painter: &Painter, canvas_rect: Rect, item: &BoardItem) {
+        let wr = self.item_bbox(item);
+        if wr == Rect::NOTHING {
+            return;
+        }
+        let sr = Rect::from_min_max(
+            self.world_to_screen(canvas_rect, wr.min),
+            self.world_to_screen(canvas_rect, wr.max),
+        )
+        .expand(4.0);
+        if !matches!(item, BoardItem::Arrow { .. }) {
+            painter.rect_stroke(sr, Rounding::same(3.0), Stroke::new(1.2, N8N));
+        }
+        for (_, wp) in item_handles(item, wr) {
+            let sp = self.world_to_screen(canvas_rect, wp);
+            painter.rect_filled(Rect::from_center_size(sp, Vec2::splat(9.0)), Rounding::same(2.0), BG_BAR);
+            painter.rect_stroke(Rect::from_center_size(sp, Vec2::splat(9.0)), Rounding::same(2.0), Stroke::new(1.5, N8N));
+        }
+    }
+
+    fn draw_inline_editor(&mut self, ui: &mut Ui, canvas_rect: Rect) {
+        let Some(mut edit) = self.inline_edit.take() else {
+            return;
+        };
+        let Some(item) = self.items.iter().find(|it| it.id() == edit.item_id) else {
+            return;
+        };
+        let wr = self.item_bbox(item);
+        let pos = self.world_to_screen(canvas_rect, wr.min);
+        let area_id = egui::Id::new("inline_edit_area");
+        let mut commit = false;
+        let mut cancel = false;
+
+        egui::Area::new(area_id)
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::none()
+                    .fill(BG_INPUT)
+                    .stroke(Stroke::new(1.5, N8N))
+                    .rounding(Rounding::same(5.0))
+                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                    .show(ui, |ui| {
+                        let resp = if edit.multiline {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut edit.buffer)
+                                    .desired_rows(4)
+                                    .desired_width(240.0),
+                            )
+                        } else {
+                            ui.add(egui::TextEdit::singleline(&mut edit.buffer).desired_width(180.0))
+                        };
+                        if edit.just_opened {
+                            resp.request_focus();
+                            edit.just_opened = false;
+                        } else if resp.lost_focus() {
+                            commit = true;
+                        }
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            cancel = true;
+                        }
+                        if !edit.multiline && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            commit = true;
+                        }
+                    });
+            });
+
+        if cancel {
+            if edit.is_new_text {
+                self.items.retain(|it| it.id() != edit.item_id);
+                self.undo_stack.pop();
+                self.selection = None;
+            }
+            self.tool = Tool::Select;
+            return;
+        }
+        if commit {
+            let trimmed = edit.buffer.trim().to_string();
+            if edit.is_new_text && trimmed.is_empty() {
+                self.items.retain(|it| it.id() != edit.item_id);
+                self.undo_stack.pop();
+                self.selection = None;
+            } else if let Some(it) = self.items.iter_mut().find(|x| x.id() == edit.item_id) {
+                match it {
+                    BoardItem::Text { text, .. } | BoardItem::Note { text, .. } => *text = trimmed,
+                    BoardItem::Rect { label, .. } => *label = trimmed,
+                    _ => {}
+                }
+                self.save_board();
+            }
+            self.tool = Tool::Select;
+            return;
+        }
+        self.inline_edit = Some(edit);
+    }
+
+    fn draw_floating_toolbar(&mut self, ui: &mut Ui, rect: Rect) {
+        egui::Area::new(egui::Id::new("draw_toolbar"))
+            .fixed_pos(Pos2::new(rect.center().x - 210.0, rect.top() + 12.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::none()
+                    .fill(BG_BAR)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .rounding(Rounding::same(7.0))
+                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for (tool, lbl, tip) in [
+                                (Tool::Select, "1", "Select / Move (1)"),
+                                (Tool::Hand, "2", "Pan (2)"),
+                                (Tool::Rect, "3", "Rectangle (3)"),
+                                (Tool::Arrow, "4", "Arrow (4)"),
+                                (Tool::Pen, "5", "Pen (5)"),
+                                (Tool::Text, "6", "Text (6)"),
+                                (Tool::Eraser, "7", "Eraser (7)"),
+                            ] {
+                                let active = self.tool == tool;
+                                let txt = match tool {
+                                    Tool::Select => format!("↖ {lbl}"),
+                                    Tool::Hand => format!("✋ {lbl}"),
+                                    Tool::Rect => format!("▭ {lbl}"),
+                                    Tool::Arrow => format!("↗ {lbl}"),
+                                    Tool::Pen => format!("✎ {lbl}"),
+                                    Tool::Text => format!("T {lbl}"),
+                                    Tool::Eraser => format!("⌫ {lbl}"),
+                                };
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(txt)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(if active { Color32::WHITE } else { MUTED }),
+                                )
+                                .fill(if active { N8N } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(4.0));
+                                if ui.add(btn).on_hover_text(tip).clicked() {
+                                    self.tool = tool;
+                                }
+                            }
+                            ui.separator();
+                            for hex in PALETTE {
+                                let c = parse_hex(hex);
+                                let active = self.color_hex.eq_ignore_ascii_case(hex);
+                                let (sr, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                ui.painter().circle_filled(sr.center(), 6.5, c);
+                                if active {
+                                    ui.painter().circle_stroke(sr.center(), 8.0, Stroke::new(1.5, Color32::WHITE));
+                                }
+                                if resp.clicked() {
+                                    self.color_hex = hex.to_string();
+                                    if let Some(Selection::Item(sid)) = self.selection.clone() {
+                                        if let Some(idx) = self.items.iter().position(|it| it.id() == sid) {
+                                            self.push_undo();
+                                            self.items[idx].set_color(hex);
+                                            self.save_board();
+                                        }
+                                    }
+                                }
+                            }
+                            ui.separator();
+                            if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶").frame(false)).on_hover_text("Undo (Ctrl+Z)").clicked() {
+                                self.undo();
+                            }
+                            if ui.add_enabled(!self.items.is_empty(), egui::Button::new("🗑").frame(false)).on_hover_text("Clear board").clicked() {
+                                self.push_undo();
+                                self.items.clear();
+                                self.selection = None;
+                                self.save_board();
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn draw_zoom_controls(&mut self, ui: &mut Ui, rect: Rect) {
+        egui::Area::new(egui::Id::new("zoom_controls"))
+            .fixed_pos(Pos2::new(rect.left() + 14.0, rect.bottom() - 42.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::none()
+                    .fill(BG_BAR)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new("−").frame(false)).clicked() {
+                                self.zoom = (self.zoom / 1.15).max(0.28);
+                            }
+                            ui.label(egui::RichText::new(format!("{}%", (self.zoom * 100.0).round())).monospace().size(11.0).color(MUTED));
+                            if ui.add(egui::Button::new("+").frame(false)).clicked() {
+                                self.zoom = (self.zoom * 1.15).min(2.5);
+                            }
+                            if ui.add(egui::Button::new("Fit").frame(false)).clicked() {
+                                self.fit_view(rect);
+                            }
+                            if ui.add(egui::Button::new("Auto").frame(false)).clicked() {
+                                self.auto_layout(true);
+                                self.fit_view(rect);
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn draw_table(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin::same(12.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Filter PID, name, command…").desired_width(280.0));
+                    egui::ComboBox::from_id_salt("role_filter")
+                        .selected_text(["All", "Claude / AGY", "CPU > 0.5%", "RAM > 150MB"][self.role_filter])
+                        .show_ui(ui, |ui| {
+                            for (i, l) in ["All", "Claude / AGY", "CPU > 0.5%", "RAM > 150MB"].iter().enumerate() {
+                                ui.selectable_value(&mut self.role_filter, i, *l);
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+
+                let q = self.search.trim().to_lowercase();
+                let mut rows: Vec<_> = self
+                    .state
+                    .processes
+                    .iter()
+                    .filter(|p| {
+                        match self.role_filter {
+                            1 => matches!(p.tag.as_str(), "claude" | "agy-subagent" | "agy-cli" | "agy-ide"),
+                            2 => p.cpu_pct > 0.5,
+                            3 => p.mem_mb > 150.0,
+                            _ => true,
+                        }
+                    })
+                    .filter(|p| {
+                        q.is_empty()
+                            || p.pid.to_string().contains(&q)
+                            || p.comm.to_lowercase().contains(&q)
+                            || p.tag.to_lowercase().contains(&q)
+                            || p.cmd.to_lowercase().contains(&q)
+                    })
+                    .collect();
+
+                rows.sort_by(|a, b| {
+                    let ord = match self.sort_col {
+                        SortCol::Pid => a.pid.cmp(&b.pid),
+                        SortCol::Ppid => a.ppid.cmp(&b.ppid),
+                        SortCol::Role => a.tag.cmp(&b.tag),
+                        SortCol::Name => a.comm.cmp(&b.comm),
+                        SortCol::Cpu => a.cpu_pct.partial_cmp(&b.cpu_pct).unwrap_or(std::cmp::Ordering::Equal),
+                        SortCol::Ram => a.mem_mb.partial_cmp(&b.mem_mb).unwrap_or(std::cmp::Ordering::Equal),
+                    };
+                    if self.sort_desc { ord.reverse() } else { ord }
+                });
+
+                egui::ScrollArea::both().show(ui, |ui| {
+                    egui::Grid::new("proc_table").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                        for (col, lbl) in [
+                            (SortCol::Pid, "PID"),
+                            (SortCol::Ppid, "PPID"),
+                            (SortCol::Role, "Role"),
+                            (SortCol::Name, "Name"),
+                            (SortCol::Cpu, "CPU%"),
+                            (SortCol::Ram, "RAM"),
+                        ] {
+                            if ui.selectable_label(self.sort_col == col, lbl).clicked() {
+                                if self.sort_col == col {
+                                    self.sort_desc = !self.sort_desc;
+                                } else {
+                                    self.sort_col = col;
+                                    self.sort_desc = true;
+                                }
+                            }
+                        }
+                        ui.label("Up");
+                        ui.label("Command");
+                        ui.end_row();
+
+                        for p in rows.iter().take(250) {
+                            ui.label(egui::RichText::new(p.pid.to_string()).monospace().size(11.5));
+                            ui.label(egui::RichText::new(p.ppid.to_string()).monospace().size(11.5).color(DIM));
+                            let tc = match p.tag.as_str() {
+                                "claude" => CLAUDE,
+                                "agy-subagent" => AGY,
+                                "agy-cli" => CLI,
+                                "agy-ide" => IDE,
+                                _ => MUTED,
+                            };
+                            ui.label(egui::RichText::new(&p.tag).monospace().size(11.0).color(tc));
+                            ui.label(egui::RichText::new(&p.comm).monospace().size(11.5));
+                            ui.label(egui::RichText::new(format!("{:.1}", p.cpu_pct)).monospace().size(11.5).color(if p.cpu_pct >= 10.0 { N8N } else { TEXT }));
+                            ui.label(egui::RichText::new(format!("{:.1}M", p.mem_mb)).monospace().size(11.5));
+                            ui.label(egui::RichText::new(&p.uptime).monospace().size(11.0).color(DIM));
+                            ui.label(egui::RichText::new(ellipsize(&p.cmd, 90)).monospace().size(11.0).color(MUTED));
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+    }
+}
+
+impl eframe::App for NukeApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_scan();
+        let focused = ctx.input(|i| i.focused);
+        if self.refresh_secs > 0 && self.last_refresh.elapsed() >= Duration::from_secs(self.refresh_secs) {
+            self.refresh();
+        }
+        if focused {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
+        self.draw_topbar(ctx);
+        self.draw_inspector(ctx);
+        match self.tab {
+            Tab::Canvas => self.draw_canvas(ctx),
+            Tab::Table => self.draw_table(ctx),
+        }
+    }
+}
+
+fn item_handles(item: &BoardItem, wr: Rect) -> Vec<(HandleKind, Pos2)> {
+    match item {
+        BoardItem::Rect { .. } => vec![
+            (HandleKind::TL, wr.left_top()),
+            (HandleKind::TR, wr.right_top()),
+            (HandleKind::BL, wr.left_bottom()),
+            (HandleKind::BR, wr.right_bottom()),
+        ],
+        BoardItem::Arrow { x1, y1, x2, y2, .. } => vec![
+            (HandleKind::Start, Pos2::new(*x1, *y1)),
+            (HandleKind::End, Pos2::new(*x2, *y2)),
+        ],
+        BoardItem::Image { .. } => vec![(HandleKind::ImgBR, wr.right_bottom())],
+        BoardItem::Note { .. } => vec![(HandleKind::NoteBR, wr.right_bottom())],
+        _ => Vec::new(),
+    }
+}
+
+fn apply_handle_drag(item: &mut BoardItem, handle: HandleKind, wp: Pos2) {
+    match (item, handle) {
+        (BoardItem::Rect { x1, y1, .. }, HandleKind::TL) => {
+            *x1 = wp.x;
+            *y1 = wp.y;
+        }
+        (BoardItem::Rect { x2, y1, .. }, HandleKind::TR) => {
+            *x2 = wp.x;
+            *y1 = wp.y;
+        }
+        (BoardItem::Rect { x1, y2, .. }, HandleKind::BL) => {
+            *x1 = wp.x;
+            *y2 = wp.y;
+        }
+        (BoardItem::Rect { x2, y2, .. }, HandleKind::BR) => {
+            *x2 = wp.x;
+            *y2 = wp.y;
+        }
+        (BoardItem::Arrow { x1, y1, .. }, HandleKind::Start) => {
+            *x1 = wp.x;
+            *y1 = wp.y;
+        }
+        (BoardItem::Arrow { x2, y2, .. }, HandleKind::End) => {
+            *x2 = wp.x;
+            *y2 = wp.y;
+        }
+        (BoardItem::Image { x, w, h, .. }, HandleKind::ImgBR) => {
+            let ratio = (*h / (*w).max(1.0)).max(0.05);
+            *w = (wp.x - *x).max(50.0);
+            *h = (*w * ratio).max(36.0);
+        }
+        (BoardItem::Note { x, w, .. }, HandleKind::NoteBR) => {
+            *w = (wp.x - *x).clamp(120.0, 640.0);
+        }
+        _ => {}
+    }
+}
+
+fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
+    kv_row(ui, "PID", &a.pid.to_string());
+    kv_row(ui, "PPID", &a.ppid.to_string());
+    kv_row(
+        ui,
+        "Owner",
+        &a.owner_claude_pid
+            .map(|p| format!("Claude {p}"))
+            .unwrap_or_else(|| "Standalone".to_string()),
+    );
+    kv_row(ui, "Role", &a.role);
+    kv_row(ui, "CPU/RAM", &format!("{:.1}% / {:.1} MB", a.cpu_pct, a.mem_mb));
+    kv_row(ui, "Uptime", &a.uptime);
+    kv_row(ui, "CWD", &a.cwd);
+    ui.add_space(8.0);
+    let lbl = if a.last_ago.is_empty() {
+        "Activity".to_string()
+    } else {
+        format!("Activity ({})", a.last_ago)
+    };
+    section_box(ui, &lbl, &a.latest_action);
+    ui.add_space(8.0);
+    section_box(ui, "Prompt", if a.prompt.is_empty() { &a.cmdline } else { &a.prompt });
+}
+
+fn kv_row(ui: &mut Ui, k: &str, v: &str) {
+    ui.horizontal(|ui| {
+        ui.add_sized([68.0, 16.0], egui::Label::new(egui::RichText::new(k).monospace().size(11.0).color(DIM)));
+        ui.label(egui::RichText::new(v).monospace().size(11.0).color(TEXT));
+    });
+}
+
+fn section_box(ui: &mut Ui, title: &str, body: &str) {
+    ui.label(egui::RichText::new(title.to_uppercase()).size(10.0).color(DIM));
+    egui::Frame::none()
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0, BORDER))
+        .rounding(Rounding::same(5.0))
+        .inner_margin(egui::Margin::same(8.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(if body.is_empty() { "—" } else { body }).monospace().size(11.0).color(TEXT));
+        });
+}
+
+fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq < 0.0001 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn parse_hex(s: &str) -> Color32 {
+    let h = s.trim_start_matches('#');
+    if h.len() == 6 {
+        let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(0x9a);
+        let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(0xa0);
+        let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(0xa6);
+        return Color32::from_rgb(r, g, b);
+    }
+    MUTED
+}
+
+fn ellipsize(s: &str, max_chars: usize) -> String {
+    let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let c = one.chars().count();
+    if c <= max_chars {
+        return one;
+    }
+    let mut out: String = one.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn apply_n8n_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.window_fill = BG_BAR;
+    v.panel_fill = BG_BAR;
+    v.extreme_bg_color = BG_INPUT;
+    v.widgets.inactive.bg_fill = BG_NODE;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, N8N);
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(0xff, 0x6d, 0x5a, 70);
+    v.selection.stroke = Stroke::new(1.0, N8N);
+    ctx.set_visuals(v);
+}
