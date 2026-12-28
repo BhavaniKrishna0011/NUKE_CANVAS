@@ -217,7 +217,9 @@ impl ProcScanner {
         }
         self.prev_ticks.retain(|pid, _| alive.contains(pid));
         for p in raw_map.values() {
-            if matches!(p.comm.as_str(), "claude" | "agy") {
+            if matches!(p.comm.as_str(), "claude" | "agy")
+                || (p.comm == "claude.exe" && p.cmd.contains("bg-spare") && !p.cmd.contains("bg-pty-host"))
+            {
                 let hist = self.cpu_hist.entry(p.pid).or_default();
                 hist.push(p.cpu_pct);
                 if hist.len() > 20 {
@@ -230,7 +232,12 @@ impl ProcScanner {
 
         let mut claude_pids: Vec<i32> = raw_map
             .values()
-            .filter(|p| p.comm == "claude")
+            .filter(|p| {
+                p.comm == "claude"
+                    || (p.comm == "claude.exe"
+                        && p.cmd.contains("bg-spare")
+                        && !p.cmd.contains("bg-pty-host"))
+            })
             .map(|p| p.pid)
             .collect();
         claude_pids.sort();
@@ -246,19 +253,24 @@ impl ProcScanner {
         let mut claude_map: HashMap<i32, ClaudeInfo> = HashMap::new();
         for cpid in &claude_pids {
             let p = &raw_map[cpid];
+            let is_bg = p.comm == "claude.exe";
             let chain = ancestors(*cpid, &raw_map);
-            let terminal = chain
-                .iter()
-                .filter(|&&a| a != *cpid)
-                .find_map(|a| {
-                    let c = raw_map.get(a)?.comm.as_str();
-                    if matches!(c, "kitty" | "alacritty" | "gnome-terminal" | "foot" | "wezterm" | "tmux" | "konsole") {
-                        Some(c.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| "shell".to_string());
+            let terminal = if is_bg {
+                "headless (bg)".to_string()
+            } else {
+                chain
+                    .iter()
+                    .filter(|&&a| a != *cpid)
+                    .find_map(|a| {
+                        let c = raw_map.get(a)?.comm.as_str();
+                        if matches!(c, "kitty" | "alacritty" | "gnome-terminal" | "foot" | "wezterm" | "tmux" | "konsole") {
+                            Some(c.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| "shell".to_string())
+            };
             let session = read_claude_session(*cpid, &p.cwd);
             let proj = basename(&p.cwd);
             let raw_title = if !session.title.is_empty() {
