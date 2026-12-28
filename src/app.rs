@@ -4,7 +4,7 @@ use egui::{
     Align2, Color32, ColorImage, CursorIcon, FontId, Key, Painter, Pos2, Rect,
     Rounding, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -79,6 +79,7 @@ struct FlowNode {
     has_out: bool,
     parent_id: Option<String>,
     size: Vec2,
+    cpu_hist: Vec<f32>,
 }
 
 #[derive(Clone)]
@@ -87,6 +88,7 @@ struct FlowEdge {
     to: String,
     color: Color32,
     dashed: bool,
+    animated: bool,
     label: &'static str,
 }
 
@@ -100,10 +102,22 @@ enum Selection {
 enum DragMode {
     Pan,
     Node { id: String, start_world: Pos2, orig: Pos2 },
-    Item { id: String, start_world: Pos2, orig_snapshot: Vec<BoardItem>, last_world: Pos2 },
+    Items { ids: Vec<String>, start_world: Pos2, orig_snapshot: Vec<BoardItem>, last_world: Pos2 },
+    Marquee { start_world: Pos2, cur_world: Pos2 },
     Handle { id: String, handle: HandleKind, orig_snapshot: Vec<BoardItem> },
     DrawNew { id: String },
     Erase { changed: bool },
+}
+
+#[derive(Clone)]
+struct ClaudeLauncher {
+    open: bool,
+    cwd: String,
+    name: String,
+    prompt: String,
+    remote_control: bool,
+    background: bool,
+    status: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,17 +166,28 @@ pub struct NukeApp {
     graph_edges: Vec<FlowEdge>,
 
     // Persistent Excalidraw-style board (/home/devils/NUKE/hub)
+    boards: Vec<String>,
+    active_board: String,
+    renaming_board: Option<(String, String, bool)>, // (old_name, draft, just_opened)
     items: Vec<BoardItem>,
     undo_stack: Vec<Vec<BoardItem>>,
     redo_stack: Vec<Vec<BoardItem>>,
     textures: HashMap<String, TextureHandle>,
+    snap_to_grid: bool,
+    item_clipboard: Vec<BoardItem>,
+    align_guides: Vec<(Pos2, Pos2)>,
+
+    // Headless Claude launcher (/rc enabled by default)
+    launcher: ClaudeLauncher,
 
     // Interaction
     selection: Option<Selection>,
+    selected_items: HashSet<String>,
     drag: Option<DragMode>,
     inline_edit: Option<InlineEdit>,
     last_pointer_world: Option<Pos2>,
     clipboard_note_toast: Option<(String, Instant)>,
+    anim_start: Instant,
 
     // Table state
     search: String,
@@ -197,7 +222,9 @@ impl NukeApp {
             hostname: "scanning…".to_string(),
             ..Default::default()
         };
-        let items = board::load_board();
+        let boards = board::list_boards();
+        let active_board = "Main".to_string();
+        let items = board::load_board_named(&active_board);
 
         let mut app = Self {
             state,
@@ -217,15 +244,32 @@ impl NukeApp {
             node_positions: HashMap::new(),
             graph_nodes: Vec::new(),
             graph_edges: Vec::new(),
+            boards,
+            active_board,
+            renaming_board: None,
             items,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             textures: HashMap::new(),
+            snap_to_grid: false,
+            item_clipboard: Vec::new(),
+            align_guides: Vec::new(),
+            launcher: ClaudeLauncher {
+                open: false,
+                cwd: "/home/devils/NUKE".to_string(),
+                name: String::new(),
+                prompt: String::new(),
+                remote_control: true,
+                background: true,
+                status: String::new(),
+            },
             selection: None,
+            selected_items: HashSet::new(),
             drag: None,
             inline_edit: None,
             last_pointer_world: None,
             clipboard_note_toast: None,
+            anim_start: Instant::now(),
             search: String::new(),
             role_filter: 0,
             sort_col: SortCol::Cpu,
@@ -249,7 +293,86 @@ impl NukeApp {
     }
 
     fn save_board(&self) {
-        board::save_board(&self.items);
+        board::save_board_named(&self.active_board, &self.items);
+    }
+
+    fn switch_board(&mut self, name: &str) {
+        if name == self.active_board {
+            return;
+        }
+        self.save_board();
+        self.active_board = name.to_string();
+        self.items = board::load_board_named(name);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.selected_items.clear();
+        self.selection = None;
+        self.textures.clear();
+        self.toast(format!("Board: {name}"));
+    }
+
+    fn create_new_board(&mut self) {
+        let mut n = self.boards.len() + 1;
+        let mut name = format!("Board {n}");
+        while self.boards.contains(&name) {
+            n += 1;
+            name = format!("Board {n}");
+        }
+        board::save_board_named(&name, &[]);
+        self.boards = board::list_boards();
+        self.switch_board(&name);
+    }
+
+    fn copy_selected_items(&mut self) {
+        let ids: Vec<String> = if !self.selected_items.is_empty() {
+            self.selected_items.iter().cloned().collect()
+        } else if let Some(Selection::Item(id)) = &self.selection {
+            vec![id.clone()]
+        } else {
+            Vec::new()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let copied: Vec<BoardItem> = self
+            .items
+            .iter()
+            .filter(|it| ids.iter().any(|x| x == it.id()))
+            .cloned()
+            .collect();
+        if !copied.is_empty() {
+            let count = copied.len();
+            self.item_clipboard = copied;
+            self.toast(format!("Copied {count} item{}", if count == 1 { "" } else { "s" }));
+        }
+    }
+
+    fn paste_copied_items(&mut self) -> bool {
+        if self.item_clipboard.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        self.selected_items.clear();
+        let mut last_id = None;
+        for orig in self.item_clipboard.clone() {
+            let mut copy = orig;
+            let nid = board::new_id("cp");
+            copy.set_id(nid.clone());
+            copy.translate(20.0, 20.0);
+            self.items.push(copy);
+            self.selected_items.insert(nid.clone());
+            last_id = Some(nid);
+        }
+        if let Some(id) = last_id {
+            self.selection = Some(Selection::Item(id));
+        }
+        // Shift clipboard copy slightly so repeated Ctrl+V cascades neatly
+        for orig in &mut self.item_clipboard {
+            orig.translate(20.0, 20.0);
+        }
+        self.save_board();
+        self.toast(format!("Pasted {} item(s)", self.selected_items.len()));
+        true
     }
 
     fn undo(&mut self) {
@@ -308,6 +431,7 @@ impl NukeApp {
             has_out: true,
             parent_id: None,
             size: Vec2::new(236.0, 78.0),
+            cpu_hist: Vec::new(),
         });
 
         for (ci, c) in s.claudes.iter().enumerate() {
@@ -329,12 +453,14 @@ impl NukeApp {
                 has_out: true,
                 parent_id: None,
                 size: Vec2::new(248.0, 82.0),
+                cpu_hist: c.cpu_hist.clone(),
             });
             edges.push(FlowEdge {
                 from: "root".to_string(),
                 to: cid.clone(),
                 color: Color32::from_rgb(0x60, 0x64, 0x6b),
                 dashed: false,
+                animated: false,
                 label: "",
             });
 
@@ -357,12 +483,14 @@ impl NukeApp {
                     has_out: false,
                     parent_id: Some(cid.clone()),
                     size: Vec2::new(246.0, 82.0),
+                    cpu_hist: a.cpu_hist.clone(),
                 });
                 edges.push(FlowEdge {
                     from: cid.clone(),
                     to: aid,
                     color: AGY,
                     dashed: false,
+                    animated: true,
                     label: "subagent",
                 });
             }
@@ -388,12 +516,14 @@ impl NukeApp {
                     has_out: false,
                     parent_id: Some(cid.clone()),
                     size: Vec2::new(236.0, 62.0),
+                    cpu_hist: Vec::new(),
                 });
                 edges.push(FlowEdge {
                     from: cid,
                     to: gid,
                     color: Color32::from_rgb(0x4b, 0x4f, 0x56),
                     dashed: true,
+                    animated: false,
                     label: "",
                 });
             }
@@ -414,12 +544,14 @@ impl NukeApp {
                 has_out: false,
                 parent_id: None,
                 size: Vec2::new(236.0, 78.0),
+                cpu_hist: a.cpu_hist.clone(),
             });
             edges.push(FlowEdge {
                 from: "root".to_string(),
                 to: oid,
                 color: Color32::from_rgb(0x4b, 0x4f, 0x56),
                 dashed: true,
+                animated: false,
                 label: if is_ide { "ide" } else { "cli" },
             });
         }
@@ -684,12 +816,25 @@ impl NukeApp {
                 self.redo();
                 return;
             }
+            if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::C) && self.tab == Tab::Canvas {
+                self.copy_selected_items();
+                return;
+            }
             if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::V) && self.tab == Tab::Canvas {
-                self.paste_from_clipboard(canvas_rect);
+                if !self.paste_copied_items() {
+                    self.paste_from_clipboard(canvas_rect);
+                }
                 return;
             }
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
-                if let Some(Selection::Item(id)) = self.selection.clone() {
+                if !self.selected_items.is_empty() {
+                    self.push_undo();
+                    let rm = self.selected_items.clone();
+                    self.items.retain(|it| !rm.contains(it.id()));
+                    self.selected_items.clear();
+                    self.selection = None;
+                    self.save_board();
+                } else if let Some(Selection::Item(id)) = self.selection.clone() {
                     self.push_undo();
                     self.items.retain(|it| it.id() != id);
                     self.selection = None;
@@ -806,6 +951,147 @@ impl NukeApp {
         None
     }
 
+    fn draw_board_tabs(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Canvas {
+            return;
+        }
+        egui::TopBottomPanel::top("board_tabs")
+            .exact_height(30.0)
+            .frame(egui::Frame::none().fill(Color32::from_rgb(0x21, 0x22, 0x25)).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12.0, 0.0)))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let boards = self.boards.clone();
+                    for name in boards {
+                        let is_active = self.active_board == name;
+                        if let Some((old, draft, just_opened)) = &mut self.renaming_board {
+                            if old == &name {
+                                let resp = ui.add(egui::TextEdit::singleline(draft).desired_width(110.0));
+                                if *just_opened {
+                                    resp.request_focus();
+                                    *just_opened = false;
+                                } else if resp.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    let old_n = old.clone();
+                                    let new_n = draft.clone();
+                                    self.renaming_board = None;
+                                    if let Ok(final_name) = board::rename_board(&old_n, &new_n) {
+                                        if self.active_board == old_n {
+                                            self.active_board = final_name;
+                                        }
+                                        self.boards = board::list_boards();
+                                    }
+                                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                    self.renaming_board = None;
+                                }
+                                continue;
+                            }
+                        }
+
+                        let btn = egui::Button::new(
+                            egui::RichText::new(&name)
+                                .size(11.5)
+                                .color(if is_active { TEXT } else { MUTED }),
+                        )
+                        .fill(if is_active { BG_NODE } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0_f32, if is_active { BORDER_STRONG } else { Color32::TRANSPARENT }))
+                        .rounding(Rounding::same(4.0));
+                        let resp = ui.add(btn);
+                        if resp.clicked() {
+                            self.switch_board(&name);
+                        }
+                        if resp.double_clicked() && name != "Main" {
+                            self.renaming_board = Some((name.clone(), name.clone(), true));
+                        }
+                        if is_active && name != "Main" {
+                            if ui.add(egui::Button::new(egui::RichText::new("×").size(11.0).color(DIM)).frame(false)).clicked() {
+                                board::delete_board(&name);
+                                self.boards = board::list_boards();
+                                self.switch_board("Main");
+                            }
+                        }
+                    }
+
+                    if ui.add(egui::Button::new(egui::RichText::new("+").size(13.0).color(MUTED)).frame(false)).on_hover_text("New board").clicked() {
+                        self.create_new_board();
+                    }
+                });
+            });
+    }
+
+    fn draw_claude_launcher(&mut self, ctx: &egui::Context) {
+        if !self.launcher.open {
+            return;
+        }
+        let mut open = self.launcher.open;
+        let mut should_launch = false;
+
+        egui::Window::new("Launch Claude (Headless)")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("DIRECTORY").size(10.0).color(DIM));
+                ui.add(egui::TextEdit::singleline(&mut self.launcher.cwd).desired_width(f32::INFINITY));
+                ui.add_space(6.0);
+
+                ui.label(egui::RichText::new("SESSION NAME (OPTIONAL)").size(10.0).color(DIM));
+                ui.add(egui::TextEdit::singleline(&mut self.launcher.name).hint_text("e.g. zephvion-fix").desired_width(f32::INFINITY));
+                ui.add_space(6.0);
+
+                ui.label(egui::RichText::new("PROMPT").size(10.0).color(DIM));
+                ui.add(egui::TextEdit::multiline(&mut self.launcher.prompt).desired_rows(4).desired_width(f32::INFINITY));
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.launcher.remote_control, "Remote Control (/rc)");
+                    ui.checkbox(&mut self.launcher.background, "Background (--bg)");
+                });
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("Launch").color(Color32::WHITE)).fill(CLAUDE)).clicked() {
+                        should_launch = true;
+                    }
+                    if !self.launcher.status.is_empty() {
+                        ui.label(egui::RichText::new(&self.launcher.status).monospace().size(11.0).color(MUTED));
+                    }
+                });
+            });
+
+        self.launcher.open = open;
+
+        if should_launch {
+            let mut cmd = Command::new("claude");
+            if !self.launcher.cwd.trim().is_empty() {
+                cmd.current_dir(self.launcher.cwd.trim());
+            }
+            if self.launcher.background {
+                cmd.arg("--bg");
+            }
+            if self.launcher.remote_control {
+                cmd.arg("--remote-control");
+                if !self.launcher.name.trim().is_empty() {
+                    cmd.arg(self.launcher.name.trim());
+                }
+            }
+            if !self.launcher.prompt.trim().is_empty() {
+                cmd.arg(self.launcher.prompt.trim());
+            }
+            match cmd.spawn() {
+                Ok(child) => {
+                    self.toast(format!("Launched Claude (PID {})", child.id()));
+                    self.launcher.prompt.clear();
+                    self.launcher.status = format!("Started PID {}", child.id());
+                    self.launcher.open = false;
+                    self.refresh();
+                }
+                Err(e) => {
+                    self.launcher.status = format!("Error: {e}");
+                }
+            }
+        }
+    }
+
     fn draw_topbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("topbar")
             .exact_height(44.0)
@@ -857,6 +1143,17 @@ impl NukeApp {
 
                         if ui.button("Refresh").clicked() {
                             self.refresh();
+                        }
+
+                        let claude_btn = egui::Button::new(
+                            egui::RichText::new("+ Claude").size(11.5).color(Color32::WHITE),
+                        )
+                        .fill(CLAUDE)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(5.0));
+                        if ui.add(claude_btn).on_hover_text("Launch headless Claude (/rc enabled by default)").clicked() {
+                            self.launcher.open = !self.launcher.open;
+                            self.launcher.status.clear();
                         }
 
                         egui::ComboBox::from_id_salt("refresh_sel")
@@ -1240,11 +1537,34 @@ impl NukeApp {
                     }
                 }
 
-                // 5. Selection box + resize/endpoint handles
-                if let Some(Selection::Item(sid)) = &self.selection.clone() {
+                // 5. Alignment guides (while dragging items)
+                for (a, b) in &self.align_guides {
+                    let sa = self.world_to_screen(rect, *a);
+                    let sb = self.world_to_screen(rect, *b);
+                    painter.line_segment([sa, sb], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xff, 0x6d, 0x5a, 150)));
+                }
+
+                // 6. Selection boxes (multi-select + single resize handles)
+                for sid in &self.selected_items {
                     if let Some(item) = self.items.iter().find(|it| it.id() == sid) {
-                        self.paint_selection_overlay(&painter, rect, item);
+                        let show_handles = self.selected_items.len() == 1;
+                        self.paint_selection_overlay(&painter, rect, item, show_handles);
                     }
+                }
+                if self.selected_items.is_empty() {
+                    if let Some(Selection::Item(sid)) = &self.selection.clone() {
+                        if let Some(item) = self.items.iter().find(|it| it.id() == sid) {
+                            self.paint_selection_overlay(&painter, rect, item, true);
+                        }
+                    }
+                }
+
+                // 7. Marquee selection box
+                if let Some(DragMode::Marquee { start_world, cur_world }) = &self.drag {
+                    let wr = Rect::from_two_pos(*start_world, *cur_world);
+                    let sr = Rect::from_min_max(self.world_to_screen(rect, wr.min), self.world_to_screen(rect, wr.max));
+                    painter.rect_filled(sr, Rounding::same(2.0), Color32::from_rgba_unmultiplied(0xff, 0x6d, 0x5a, 28));
+                    painter.rect_stroke(sr, Rounding::same(2.0), Stroke::new(1.2_f32, N8N));
                 }
 
                 // 6. Inline text / note editor overlay
@@ -1451,9 +1771,16 @@ impl NukeApp {
                     }
                     // 2. Check foreground items (notes, images, arrows, pen, text)
                     if let Some(iid) = self.hit_test_item_excluding_rect(wp) {
-                        self.selection = Some(Selection::Item(iid.clone()));
-                        self.drag = Some(DragMode::Item {
-                            id: iid,
+                        let ids = if self.selected_items.contains(&iid) && self.selected_items.len() > 1 {
+                            self.selected_items.iter().cloned().collect()
+                        } else {
+                            self.selected_items.clear();
+                            self.selected_items.insert(iid.clone());
+                            vec![iid.clone()]
+                        };
+                        self.selection = Some(Selection::Item(iid));
+                        self.drag = Some(DragMode::Items {
+                            ids,
                             start_world: wp,
                             orig_snapshot: self.items.clone(),
                             last_world: wp,
@@ -1463,6 +1790,7 @@ impl NukeApp {
                     // 3. Check process nodes
                     if let Some(nid) = self.hit_test_node(wp) {
                         let orig = self.node_positions[&nid];
+                        self.selected_items.clear();
                         self.selection = Some(Selection::Node(nid.clone()));
                         self.drag = Some(DragMode::Node {
                             id: nid,
@@ -1473,18 +1801,26 @@ impl NukeApp {
                     }
                     // 4. Check background Rects
                     if let Some(iid) = self.hit_test_item(wp) {
-                        self.selection = Some(Selection::Item(iid.clone()));
-                        self.drag = Some(DragMode::Item {
-                            id: iid,
+                        let ids = if self.selected_items.contains(&iid) && self.selected_items.len() > 1 {
+                            self.selected_items.iter().cloned().collect()
+                        } else {
+                            self.selected_items.clear();
+                            self.selected_items.insert(iid.clone());
+                            vec![iid.clone()]
+                        };
+                        self.selection = Some(Selection::Item(iid));
+                        self.drag = Some(DragMode::Items {
+                            ids,
                             start_world: wp,
                             orig_snapshot: self.items.clone(),
                             last_world: wp,
                         });
                         return;
                     }
-                    // 5. Empty canvas → pan & clear selection
+                    // 5. Empty canvas → marquee multi-select (pan with middle-mouse or Hand tool 2)
+                    self.selected_items.clear();
                     self.selection = None;
-                    self.drag = Some(DragMode::Pan);
+                    self.drag = Some(DragMode::Marquee { start_world: wp, cur_world: wp });
                 }
             }
         }
@@ -1500,20 +1836,74 @@ impl NukeApp {
                         ctx.set_cursor_icon(CursorIcon::Grabbing);
                     }
                     DragMode::Node { id, start_world, orig } => {
-                        let delta = wp - start_world;
-                        self.node_positions.insert(id, orig + delta);
-                    }
-                    DragMode::Item { id, start_world, orig_snapshot, last_world } => {
-                        let delta = wp - last_world;
-                        if let Some(it) = self.items.iter_mut().find(|x| x.id() == id) {
-                            it.translate(delta.x, delta.y);
+                        let mut np = orig + (wp - start_world);
+                        if self.snap_to_grid {
+                            np.x = (np.x / 20.0).round() * 20.0;
+                            np.y = (np.y / 20.0).round() * 20.0;
                         }
-                        self.drag = Some(DragMode::Item {
-                            id,
+                        self.node_positions.insert(id, np);
+                    }
+                    DragMode::Items { ids, start_world, orig_snapshot, last_world: _ } => {
+                        let mut delta = wp - start_world;
+                        self.align_guides.clear();
+                        if self.snap_to_grid {
+                            delta.x = (delta.x / 20.0).round() * 20.0;
+                            delta.y = (delta.y / 20.0).round() * 20.0;
+                        }
+                        // Restore from snapshot and apply cumulative delta (keeps snapping drift-free)
+                        self.items = orig_snapshot.clone();
+                        for it in &mut self.items {
+                            if ids.iter().any(|id| id == it.id()) {
+                                it.translate(delta.x, delta.y);
+                            }
+                        }
+                        // Alignment guides for single dragged item
+                        if ids.len() == 1 {
+                            if let Some(moving) = self.items.iter().find(|x| x.id() == ids[0]) {
+                                let mr = self.item_bbox(moving);
+                                let tol = 6.0_f32;
+                                let mut snap_dx = 0.0_f32;
+                                let mut snap_dy = 0.0_f32;
+                                for other in &self.items {
+                                    if other.id() == ids[0] {
+                                        continue;
+                                    }
+                                    let or = self.item_bbox(other);
+                                    for (mx, ox) in [(mr.left(), or.left()), (mr.center().x, or.center().x), (mr.right(), or.right())] {
+                                        if (mx - ox).abs() < tol {
+                                            snap_dx = ox - mx;
+                                            let y_min = mr.top().min(or.top()) - 20.0;
+                                            let y_max = mr.bottom().max(or.bottom()) + 20.0;
+                                            self.align_guides.push((Pos2::new(ox, y_min), Pos2::new(ox, y_max)));
+                                            break;
+                                        }
+                                    }
+                                    for (my, oy) in [(mr.top(), or.top()), (mr.center().y, or.center().y), (mr.bottom(), or.bottom())] {
+                                        if (my - oy).abs() < tol {
+                                            snap_dy = oy - my;
+                                            let x_min = mr.left().min(or.left()) - 20.0;
+                                            let x_max = mr.right().max(or.right()) + 20.0;
+                                            self.align_guides.push((Pos2::new(x_min, oy), Pos2::new(x_max, oy)));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if snap_dx != 0.0 || snap_dy != 0.0 {
+                                    if let Some(m) = self.items.iter_mut().find(|x| x.id() == ids[0]) {
+                                        m.translate(snap_dx, snap_dy);
+                                    }
+                                }
+                            }
+                        }
+                        self.drag = Some(DragMode::Items {
+                            ids,
                             start_world,
                             orig_snapshot,
                             last_world: wp,
                         });
+                    }
+                    DragMode::Marquee { start_world, .. } => {
+                        self.drag = Some(DragMode::Marquee { start_world, cur_world: wp });
                     }
                     DragMode::Handle { id, handle, orig_snapshot } => {
                         if let Some(it) = self.items.iter_mut().find(|x| x.id() == id) {
@@ -1556,13 +1946,28 @@ impl NukeApp {
 
         // Release
         if primary_released {
+            self.align_guides.clear();
             if let Some(drag) = self.drag.take() {
                 match drag {
-                    DragMode::Item { orig_snapshot, start_world, last_world, .. } => {
+                    DragMode::Items { orig_snapshot, start_world, last_world, .. } => {
                         if start_world.distance(last_world) > 1.5 {
                             self.undo_stack.push(orig_snapshot);
                             self.redo_stack.clear();
                             self.save_board();
+                        }
+                    }
+                    DragMode::Marquee { start_world, cur_world } => {
+                        let mr = Rect::from_two_pos(start_world, cur_world);
+                        if mr.width() > 4.0 || mr.height() > 4.0 {
+                            self.selected_items.clear();
+                            let mut last = None;
+                            for it in &self.items {
+                                if mr.intersects(self.item_bbox(it)) {
+                                    self.selected_items.insert(it.id().to_string());
+                                    last = Some(it.id().to_string());
+                                }
+                            }
+                            self.selection = last.map(Selection::Item);
                         }
                     }
                     DragMode::Handle { orig_snapshot, .. } => {
@@ -1675,6 +2080,12 @@ impl NukeApp {
                 Stroke::new(width, color),
             );
             let mid = bez.sample(0.5);
+            let pulse_pt = if e.animated {
+                let t = (self.anim_start.elapsed().as_secs_f32() * 0.65).fract();
+                Some(bez.sample(t))
+            } else {
+                None
+            };
             if e.dashed && !active {
                 let pts = bez.flatten(Some(2.0));
                 let mut draw_on = true;
@@ -1700,6 +2111,11 @@ impl NukeApp {
                 painter.rect_filled(lr, Rounding::same(4.0), BG_CANVAS);
                 painter.rect_stroke(lr, Rounding::same(4.0), Stroke::new(1.0, BORDER));
                 painter.galley(lr.min + Vec2::new(5.0, 2.5), g, MUTED);
+            }
+
+            if let Some(dot_p) = pulse_pt {
+                painter.circle_filled(dot_p, 3.6 * self.zoom.max(0.7), AGY);
+                painter.circle_filled(dot_p, 1.8 * self.zoom.max(0.7), Color32::WHITE);
             }
         }
     }
@@ -1771,6 +2187,28 @@ impl NukeApp {
                 3.0 * self.zoom,
                 OK,
             );
+
+            // Tiny CPU sparkline (Claude & AGY nodes)
+            if n.cpu_hist.len() >= 2 && self.zoom > 0.5 {
+                let sw = 48.0 * self.zoom;
+                let sh = 14.0 * self.zoom;
+                let sr = Rect::from_min_size(
+                    Pos2::new(nr.right() - sw - 20.0 * self.zoom, nr.top() + 17.0 * self.zoom),
+                    Vec2::new(sw, sh),
+                );
+                let max_v = n.cpu_hist.iter().copied().fold(5.0_f32, f32::max);
+                let pts: Vec<Pos2> = n
+                    .cpu_hist
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let fx = i as f32 / (n.cpu_hist.len() - 1) as f32;
+                        let fy = (v / max_v).clamp(0.0, 1.0);
+                        Pos2::new(sr.left() + fx * sr.width(), sr.bottom() - fy * sr.height())
+                    })
+                    .collect();
+                painter.add(Shape::line(pts, Stroke::new(1.2_f32, n.accent)));
+            }
 
             // Footer task line
             if !n.foot.is_empty() && n.size.y >= 72.0 {
@@ -1909,7 +2347,7 @@ impl NukeApp {
         }
     }
 
-    fn paint_selection_overlay(&self, painter: &Painter, canvas_rect: Rect, item: &BoardItem) {
+    fn paint_selection_overlay(&self, painter: &Painter, canvas_rect: Rect, item: &BoardItem, show_handles: bool) {
         let wr = self.item_bbox(item);
         if wr == Rect::NOTHING {
             return;
@@ -1922,10 +2360,12 @@ impl NukeApp {
         if !matches!(item, BoardItem::Arrow { .. }) {
             painter.rect_stroke(sr, Rounding::same(3.0), Stroke::new(1.2, N8N));
         }
-        for (_, wp) in item_handles(item, wr) {
-            let sp = self.world_to_screen(canvas_rect, wp);
-            painter.rect_filled(Rect::from_center_size(sp, Vec2::splat(9.0)), Rounding::same(2.0), BG_BAR);
-            painter.rect_stroke(Rect::from_center_size(sp, Vec2::splat(9.0)), Rounding::same(2.0), Stroke::new(1.5, N8N));
+        if show_handles {
+            for (_, wp) in item_handles(item, wr) {
+                let sp = self.world_to_screen(canvas_rect, wp);
+                painter.rect_filled(Rect::from_center_size(sp, Vec2::splat(9.0)), Rounding::same(2.0), BG_BAR);
+                painter.rect_stroke(Rect::from_center_size(sp, Vec2::splat(9.0)), Rounding::same(2.0), Stroke::new(1.5, N8N));
+            }
         }
     }
 
@@ -2069,6 +2509,19 @@ impl NukeApp {
                                         }
                                     }
                                 }
+                            }
+                            ui.separator();
+                            let snap_btn = egui::Button::new(
+                                egui::RichText::new("Snap")
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(if self.snap_to_grid { Color32::WHITE } else { MUTED }),
+                            )
+                            .fill(if self.snap_to_grid { N8N } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(4.0));
+                            if ui.add(snap_btn).on_hover_text("Snap to 20px grid").clicked() {
+                                self.snap_to_grid = !self.snap_to_grid;
                             }
                             ui.separator();
                             if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶").frame(false)).on_hover_text("Undo (Ctrl+Z)").clicked() {
@@ -2221,15 +2674,18 @@ impl eframe::App for NukeApp {
             self.refresh();
         }
         if focused {
-            ctx.request_repaint_after(Duration::from_secs(1));
+            let has_pulse = self.graph_edges.iter().any(|e| e.animated);
+            ctx.request_repaint_after(Duration::from_millis(if has_pulse { 33 } else { 1000 }));
         }
 
         self.draw_topbar(ctx);
+        self.draw_board_tabs(ctx);
         self.draw_inspector(ctx);
         match self.tab {
             Tab::Canvas => self.draw_canvas(ctx),
             Tab::Table => self.draw_table(ctx),
         }
+        self.draw_claude_launcher(ctx);
     }
 }
 

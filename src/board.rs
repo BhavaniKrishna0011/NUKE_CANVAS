@@ -217,31 +217,115 @@ pub fn board_file() -> PathBuf {
     hub_dir().join("board.json")
 }
 
+pub fn boards_dir() -> PathBuf {
+    hub_dir().join("boards")
+}
+
 pub fn ensure_hub() {
     let _ = fs::create_dir_all(images_dir());
+    let _ = fs::create_dir_all(boards_dir());
     let bf = board_file();
     if !bf.exists() {
         let _ = fs::write(&bf, "[]\n");
     }
 }
 
-pub fn load_board() -> Vec<BoardItem> {
+pub fn sanitize_board_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim().to_string();
+    if trimmed.is_empty() {
+        "Board".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn board_path_for(name: &str) -> PathBuf {
+    if name == "Main" {
+        board_file()
+    } else {
+        boards_dir().join(format!("{}.json", sanitize_board_name(name)))
+    }
+}
+
+pub fn list_boards() -> Vec<String> {
     ensure_hub();
-    let Ok(raw) = fs::read_to_string(board_file()) else {
+    let mut names = vec!["Main".to_string()];
+    if let Ok(entries) = fs::read_dir(boards_dir()) {
+        let mut extras = Vec::new();
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if stem != "Main" && !stem.ends_with(".tmp") {
+                        extras.push(stem.to_string());
+                    }
+                }
+            }
+        }
+        extras.sort();
+        names.extend(extras);
+    }
+    names
+}
+
+pub fn load_board_named(name: &str) -> Vec<BoardItem> {
+    ensure_hub();
+    let p = board_path_for(name);
+    let Ok(raw) = fs::read_to_string(p) else {
         return Vec::new();
     };
     serde_json::from_str::<Vec<BoardItem>>(&raw).unwrap_or_default()
 }
 
-pub fn save_board(items: &[BoardItem]) {
+pub fn save_board_named(name: &str, items: &[BoardItem]) {
     ensure_hub();
     let Ok(json) = serde_json::to_string_pretty(items) else {
         return;
     };
-    let tmp = hub_dir().join("board.json.tmp");
+    let dst = board_path_for(name);
+    let tmp = dst.with_extension("json.tmp");
     if fs::write(&tmp, json).is_ok() {
-        let _ = fs::rename(&tmp, board_file());
+        let _ = fs::rename(&tmp, dst);
     }
+}
+
+pub fn rename_board(old: &str, new: &str) -> Result<String, String> {
+    if old == "Main" {
+        return Err("Cannot rename Main board".to_string());
+    }
+    let clean = sanitize_board_name(new);
+    if clean == "Main" {
+        return Err("Reserved name".to_string());
+    }
+    let src = board_path_for(old);
+    let dst = board_path_for(&clean);
+    if dst.exists() {
+        return Err("Board already exists".to_string());
+    }
+    fs::rename(src, dst).map_err(|e| e.to_string())?;
+    Ok(clean)
+}
+
+pub fn delete_board(name: &str) {
+    if name == "Main" {
+        return;
+    }
+    let _ = fs::remove_file(board_path_for(name));
+}
+
+#[allow(dead_code)]
+pub fn load_board() -> Vec<BoardItem> {
+    load_board_named("Main")
+}
+
+#[allow(dead_code)]
+pub fn save_board(items: &[BoardItem]) {
+    save_board_named("Main", items);
 }
 
 pub fn save_rgba_image(width: usize, height: usize, rgba: &[u8]) -> Result<(String, String), String> {

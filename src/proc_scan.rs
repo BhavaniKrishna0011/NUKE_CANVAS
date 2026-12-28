@@ -46,6 +46,7 @@ pub struct AgyInfo {
     pub uptime: String,
     pub cpu_pct: f32,
     pub mem_mb: f32,
+    pub cpu_hist: Vec<f32>,
     pub prompt: String,
     pub cmdline: String,
     pub latest_action: String,
@@ -61,6 +62,7 @@ pub struct ClaudeInfo {
     pub uptime: String,
     pub cpu_pct: f32,
     pub mem_mb: f32,
+    pub cpu_hist: Vec<f32>,
     pub terminal: String,
     pub session: ClaudeSession,
     pub agys: Vec<AgyInfo>,
@@ -80,6 +82,7 @@ pub struct ProcRow {
 }
 
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
 pub struct SystemState {
     pub timestamp: String,
     pub hostname: String,
@@ -113,6 +116,7 @@ struct RawProc {
 
 pub struct ProcScanner {
     prev_ticks: HashMap<i32, (u64, f64)>,
+    cpu_hist: HashMap<i32, Vec<f32>>,
     clk_tck: f64,
     page_size: u64,
 }
@@ -127,6 +131,7 @@ impl ProcScanner {
     pub fn new() -> Self {
         Self {
             prev_ticks: HashMap::new(),
+            cpu_hist: HashMap::new(),
             clk_tck: 100.0,
             page_size: 4096,
         }
@@ -208,6 +213,17 @@ impl ProcScanner {
             }
         }
         self.prev_ticks.retain(|pid, _| alive.contains(pid));
+        for p in raw_map.values() {
+            if matches!(p.comm.as_str(), "claude" | "agy") {
+                let hist = self.cpu_hist.entry(p.pid).or_default();
+                hist.push(p.cpu_pct);
+                if hist.len() > 20 {
+                    let drop_n = hist.len() - 20;
+                    hist.drain(0..drop_n);
+                }
+            }
+        }
+        self.cpu_hist.retain(|pid, _| alive.contains(pid));
 
         let mut claude_pids: Vec<i32> = raw_map
             .values()
@@ -259,6 +275,7 @@ impl ProcScanner {
                     uptime: fmt_duration(p.elapsed),
                     cpu_pct: p.cpu_pct,
                     mem_mb: p.mem_mb,
+                    cpu_hist: self.cpu_hist.get(cpid).cloned().unwrap_or_default(),
                     terminal,
                     session,
                     agys: Vec::new(),
@@ -309,6 +326,7 @@ impl ProcScanner {
                 uptime: fmt_duration(p.elapsed),
                 cpu_pct: p.cpu_pct,
                 mem_mb: p.mem_mb,
+                cpu_hist: self.cpu_hist.get(apid).cloned().unwrap_or_default(),
                 prompt,
                 cmdline: truncate_chars(&p.cmd, 500),
                 latest_action,
