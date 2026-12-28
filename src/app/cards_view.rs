@@ -31,9 +31,11 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<String>, Receiver<Vec<
         let dir = crate::board::hub_dir();
         // Last thing each source said, and when it changed, so a countdown is not reset.
         let mut heard: HashMap<String, (String, i64)> = HashMap::new();
-        let mut last = Vec::new();
+        // `None` until the first read, so that one is sent even when there are no cards.
+        let mut last: Option<Vec<Shown>> = None;
+        let mut wait = Duration::ZERO;
         loop {
-            match dismiss_rx.recv_timeout(Duration::from_secs(2)) {
+            match dismiss_rx.recv_timeout(std::mem::replace(&mut wait, Duration::from_secs(2))) {
                 Ok(id) => {
                     cards::remove_in(&dir, &id);
                     heard.remove(&id);
@@ -70,8 +72,8 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<String>, Receiver<Vec<
                     Shown { card, reachable }
                 })
                 .collect();
-            if shown != last {
-                last = shown.clone();
+            if last.as_ref() != Some(&shown) {
+                last = Some(shown.clone());
                 if out_tx.send(shown).is_err() {
                     return;
                 }
@@ -199,6 +201,7 @@ impl NukeApp {
     pub(super) fn poll_cards(&mut self) {
         while let Ok(shown) = self.cards_rx.try_recv() {
             self.cards = shown;
+            self.cards_loaded = true;
         }
     }
 

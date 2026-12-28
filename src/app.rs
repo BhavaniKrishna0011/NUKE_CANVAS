@@ -371,6 +371,8 @@ pub struct NukeApp {
     card_rects: HashMap<String, Rect>,
     /// The view has been fitted once to include cards.
     cards_fitted: bool,
+    /// The first read of the cards has arrived.
+    cards_loaded: bool,
     /// What the last live launch has to say.
     launch_rx: Option<Receiver<String>>,
 
@@ -514,6 +516,7 @@ impl NukeApp {
             cards: Vec::new(),
             card_rects: HashMap::new(),
             cards_fitted: false,
+            cards_loaded: false,
             cards_tx,
             cards_rx,
             launch_rx: None,
@@ -2351,10 +2354,13 @@ impl NukeApp {
                 self.last_canvas_rect = rect;
                 if self.has_completed_initial_scan {
                     self.place_cards(rect.width().max(960.0));
-                    if !self.cards_fitted && !self.card_rects.is_empty() {
+                    // Only at startup: a card arriving later must not move the view.
+                    if !self.cards_fitted && self.cards_loaded {
                         self.cards_fitted = true;
-                        self.fit_view(rect);
-                        self.keep_cards_readable();
+                        if !self.card_rects.is_empty() {
+                            self.fit_view(rect);
+                            self.keep_cards_readable();
+                        }
                     }
                 }
                 if !self.initialized_fit && self.has_completed_initial_scan {
@@ -4596,6 +4602,7 @@ mod tests {
             cards: Vec::new(),
             card_rects: HashMap::new(),
             cards_fitted: false,
+            cards_loaded: false,
             cards_tx: mpsc::channel().0,
             cards_rx: mpsc::channel().1,
             launch_rx: None,
