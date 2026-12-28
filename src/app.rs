@@ -175,6 +175,8 @@ pub struct NukeApp {
     textures: HashMap<String, TextureHandle>,
     snap_to_grid: bool,
     item_clipboard: Vec<BoardItem>,
+    prefer_item_paste: bool,
+    was_focused: bool,
     align_guides: Vec<(Pos2, Pos2)>,
 
     // Headless Claude launcher (/rc enabled by default)
@@ -261,6 +263,8 @@ impl NukeApp {
             textures: HashMap::new(),
             snap_to_grid: false,
             item_clipboard: Vec::new(),
+            prefer_item_paste: false,
+            was_focused: true,
             align_guides: Vec::new(),
             launcher: ClaudeLauncher {
                 open: false,
@@ -363,6 +367,7 @@ impl NukeApp {
         if !copied.is_empty() {
             let count = copied.len();
             self.item_clipboard = copied;
+            self.prefer_item_paste = true;
             self.toast(format!("Copied {count} item{}", if count == 1 { "" } else { "s" }));
         }
     }
@@ -819,12 +824,20 @@ impl NukeApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            // User switched back from another app — assume Ctrl+V now targets the OS clipboard
+            self.prefer_item_paste = false;
+        }
+        self.was_focused = focused;
+
         let wants_kb = ctx.wants_keyboard_input() || self.inline_edit.is_some();
         if wants_kb {
             return;
         }
         let mut do_copy = false;
         let mut do_paste = false;
+        let mut paste_event_text: Option<String> = None;
         let mut do_undo = false;
         let mut do_redo = false;
         let mut do_delete = false;
@@ -835,7 +848,21 @@ impl NukeApp {
             for ev in &i.events {
                 match ev {
                     egui::Event::Copy => do_copy = true,
-                    egui::Event::Paste(_) => do_paste = true,
+                    egui::Event::Paste(t) => {
+                        do_paste = true;
+                        if !t.is_empty() {
+                            paste_event_text = Some(t.clone());
+                        }
+                    }
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                        if modifiers.ctrl || modifiers.command {
+                            if *key == Key::C && self.tab == Tab::Canvas {
+                                do_copy = true;
+                            } else if *key == Key::V && self.tab == Tab::Canvas {
+                                do_paste = true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -850,12 +877,6 @@ impl NukeApp {
             if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Y) {
                 do_redo = true;
                 return;
-            }
-            if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::C) && self.tab == Tab::Canvas {
-                do_copy = true;
-            }
-            if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::V) && self.tab == Tab::Canvas {
-                do_paste = true;
             }
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
                 do_delete = true;
@@ -891,8 +912,34 @@ impl NukeApp {
             self.copy_selected_items();
         }
         if do_paste && self.tab == Tab::Canvas {
-            if !self.paste_copied_items() {
+            if self.prefer_item_paste && !self.item_clipboard.is_empty() {
+                self.paste_copied_items();
+            } else {
+                let before = self.items.len();
                 self.paste_from_clipboard(canvas_rect);
+                if self.items.len() == before {
+                    if let Some(txt) = paste_event_text {
+                        if !txt.trim().is_empty() {
+                            let origin = self
+                                .last_pointer_world
+                                .unwrap_or_else(|| self.screen_to_world(canvas_rect, canvas_rect.center()));
+                            self.push_undo();
+                            let id = board::new_id("note");
+                            self.items.push(BoardItem::Note {
+                                id: id.clone(),
+                                x: (origin.x - 110.0).round(),
+                                y: (origin.y - 36.0).round(),
+                                w: 240.0,
+                                text: txt.trim().to_string(),
+                                color: self.color_hex.clone(),
+                                font_size: 13.0,
+                            });
+                            self.selection = Some(Selection::Item(id));
+                            self.save_board();
+                            self.toast("Pasted note saved");
+                        }
+                    }
+                }
             }
         }
         if do_delete {
@@ -2916,6 +2963,10 @@ impl NukeApp {
                             ui.separator();
                             if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶").frame(false)).on_hover_text("Undo (Ctrl+Z)").clicked() {
                                 self.undo();
+                            }
+                            if ui.add(egui::Button::new(egui::RichText::new("Paste").monospace().size(10.5).color(MUTED)).frame(false)).on_hover_text("Paste clipboard image or text").clicked() {
+                                self.prefer_item_paste = false;
+                                self.paste_from_clipboard(rect);
                             }
                             if ui.add_enabled(!self.items.is_empty(), egui::Button::new("🗑").frame(false)).on_hover_text("Clear board").clicked() {
                                 self.push_undo();
