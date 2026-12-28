@@ -2125,8 +2125,8 @@ impl NukeApp {
             _ => None,
         }?;
         let p = self.node_positions.get(nid)?;
-        let br = Rect::from_min_size(Pos2::new(p.x + node.size.x - 26.0, p.y + 4.0), Vec2::splat(20.0));
-        if br.expand(3.0).contains(world_p) {
+        let br = Rect::from_min_size(Pos2::new(p.x + node.size.x - 22.0, p.y + 7.0), Vec2::splat(14.0));
+        if br.expand(5.0).contains(world_p) {
             Some(target)
         } else {
             None
@@ -2162,13 +2162,13 @@ impl NukeApp {
             };
             let p0 = self.world_to_screen(canvas_rect, Pos2::new(fp.x + fn_.size.x, fp.y + fn_.size.y * 0.5));
             let p3 = self.world_to_screen(canvas_rect, Pos2::new(tp.x, tp.y + tn.size.y * 0.5));
-            let dx = ((p3.x - p0.x).abs() * 0.5).max(50.0 * self.zoom);
+            let dx = ((p3.x - p0.x).abs() * 0.55).clamp(40.0 * self.zoom, 120.0 * self.zoom);
             let p1 = Pos2::new(p0.x + dx, p0.y);
             let p2 = Pos2::new(p3.x - dx, p3.y);
 
             let active = sel_node.is_some_and(|s| s == e.from || s == e.to);
             let color = if active { N8N } else { e.color };
-            let width = if active { 2.3 } else { 1.75 };
+            let width = if active { 2.3_f32 } else { 1.75_f32 };
 
             let bez = egui::epaint::CubicBezierShape::from_points_stroke(
                 [p0, p1, p2, p3],
@@ -2184,19 +2184,22 @@ impl NukeApp {
                 None
             };
             if e.dashed && !active {
-                let pts = bez.flatten(Some(2.0));
+                let samples = 48;
                 let mut draw_on = true;
-                let mut acc = 0.0;
-                for w in pts.windows(2) {
-                    let seg = w[0].distance(w[1]);
+                let mut acc = 0.0_f32;
+                let dash_len = (6.0 * self.zoom).max(4.0);
+                let mut prev = bez.sample(0.0);
+                for s in 1..=samples {
+                    let cur = bez.sample(s as f32 / samples as f32);
                     if draw_on {
-                        painter.line_segment([w[0], w[1]], Stroke::new(width, color));
+                        painter.line_segment([prev, cur], Stroke::new(width, color));
                     }
-                    acc += seg;
-                    if acc >= 5.0 {
+                    acc += prev.distance(cur);
+                    if acc >= dash_len {
                         draw_on = !draw_on;
                         acc = 0.0;
                     }
+                    prev = cur;
                 }
             } else {
                 painter.add(Shape::CubicBezier(bez));
@@ -2256,9 +2259,14 @@ impl NukeApp {
                 n.accent,
             );
 
-            // Title & subtitle
+            // Title & subtitle (leave clean space on right for open icon & status dot)
             let tx = ico_r.right() + 9.0 * self.zoom;
-            let max_w = nr.right() - tx - 18.0 * self.zoom;
+            let right_pad = if matches!(n.kind, NodeKind::Claude(_) | NodeKind::AgySub(_, _) | NodeKind::AgyOrphan(_)) {
+                34.0 * self.zoom
+            } else {
+                20.0 * self.zoom
+            };
+            let max_w = nr.right() - tx - right_pad;
             if max_w > 24.0 {
                 let title_t = ellipsize(&n.title, (max_w / (6.8 * self.zoom)).max(6.0) as usize);
                 painter.text(
@@ -2278,9 +2286,9 @@ impl NukeApp {
                 );
             }
 
-            // Green status dot
+            // Green status dot (bottom of icon area, cleanly separated from open button)
             painter.circle_filled(
-                Pos2::new(nr.right() - 12.0 * self.zoom, nr.top() + 24.0 * self.zoom),
+                Pos2::new(nr.right() - 12.0 * self.zoom, nr.top() + 34.0 * self.zoom),
                 3.0 * self.zoom,
                 OK,
             );
@@ -2288,50 +2296,52 @@ impl NukeApp {
             // Open-in-Kitty icon button (top-right corner on Claude & AGY nodes)
             if matches!(n.kind, NodeKind::Claude(_) | NodeKind::AgySub(_, _) | NodeKind::AgyOrphan(_)) {
                 let br = Rect::from_min_size(
-                    Pos2::new(nr.right() - 26.0 * self.zoom, nr.top() + 4.0 * self.zoom),
-                    Vec2::splat(16.0 * self.zoom),
+                    Pos2::new(nr.right() - 22.0 * self.zoom, nr.top() + 7.0 * self.zoom),
+                    Vec2::splat(14.0 * self.zoom),
                 );
-                paint_open_icon(painter, br.shrink(2.0 * self.zoom), MUTED);
+                paint_open_icon(painter, br, MUTED);
             }
 
-            // Tiny CPU sparkline (Claude & AGY nodes)
-            if n.cpu_hist.len() >= 2 && self.zoom > 0.5 {
-                let sw = 48.0 * self.zoom;
-                let sh = 14.0 * self.zoom;
-                let sr = Rect::from_min_size(
-                    Pos2::new(nr.right() - sw - 20.0 * self.zoom, nr.top() + 17.0 * self.zoom),
-                    Vec2::new(sw, sh),
-                );
-                let max_v = n.cpu_hist.iter().copied().fold(5.0_f32, f32::max);
-                let pts: Vec<Pos2> = n
-                    .cpu_hist
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let fx = i as f32 / (n.cpu_hist.len() - 1) as f32;
-                        let fy = (v / max_v).clamp(0.0, 1.0);
-                        Pos2::new(sr.left() + fx * sr.width(), sr.bottom() - fy * sr.height())
-                    })
-                    .collect();
-                painter.add(Shape::line(pts, Stroke::new(1.2_f32, n.accent)));
-            }
-
-            // Footer task line
-            if !n.foot.is_empty() && n.size.y >= 72.0 {
+            // Footer task line + clean non-overlapping CPU sparkline on the right
+            if (!n.foot.is_empty() || n.cpu_hist.len() >= 2) && n.size.y >= 72.0 {
                 let fy = nr.bottom() - 23.0 * self.zoom;
                 painter.line_segment(
                     [Pos2::new(nr.left(), fy), Pos2::new(nr.right(), fy)],
-                    Stroke::new(1.0, Color32::from_rgb(0x37, 0x39, 0x3e)),
+                    Stroke::new(1.0_f32, Color32::from_rgb(0x37, 0x39, 0x3e)),
                 );
-                let max_ch = ((nr.width() - 20.0 * self.zoom) / (6.0 * self.zoom)).max(8.0) as usize;
-                let foot_t = ellipsize(&n.foot, max_ch);
-                painter.text(
-                    Pos2::new(nr.left() + 10.0 * self.zoom, fy + 5.0 * self.zoom),
-                    Align2::LEFT_TOP,
-                    foot_t,
-                    FontId::monospace((10.0 * self.zoom).max(7.0)),
-                    Color32::from_rgb(0xb5, 0xba, 0xc0),
-                );
+                let has_spark = n.cpu_hist.len() >= 2 && self.zoom > 0.5;
+                let spark_w = if has_spark { 50.0 * self.zoom } else { 0.0 };
+                if !n.foot.is_empty() {
+                    let avail = nr.width() - 22.0 * self.zoom - spark_w - if has_spark { 8.0 * self.zoom } else { 0.0 };
+                    let max_ch = (avail / (6.0 * self.zoom)).max(6.0) as usize;
+                    let foot_t = ellipsize(&n.foot, max_ch);
+                    painter.text(
+                        Pos2::new(nr.left() + 10.0 * self.zoom, fy + 5.0 * self.zoom),
+                        Align2::LEFT_TOP,
+                        foot_t,
+                        FontId::monospace((10.0 * self.zoom).max(7.0)),
+                        Color32::from_rgb(0xb5, 0xba, 0xc0),
+                    );
+                }
+                if has_spark {
+                    let sh = 12.0 * self.zoom;
+                    let sr = Rect::from_min_size(
+                        Pos2::new(nr.right() - spark_w - 10.0 * self.zoom, fy + 5.0 * self.zoom),
+                        Vec2::new(spark_w, sh),
+                    );
+                    let max_v = n.cpu_hist.iter().copied().fold(5.0_f32, f32::max);
+                    let pts: Vec<Pos2> = n
+                        .cpu_hist
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let fx = i as f32 / (n.cpu_hist.len() - 1) as f32;
+                            let fy_p = (v / max_v).clamp(0.0, 1.0);
+                            Pos2::new(sr.left() + fx * sr.width(), sr.bottom() - fy_p * sr.height())
+                        })
+                        .collect();
+                    painter.add(Shape::line(pts, Stroke::new(1.2_f32, n.accent)));
+                }
             }
 
             // Ports

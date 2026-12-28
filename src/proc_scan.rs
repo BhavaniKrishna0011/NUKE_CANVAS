@@ -233,10 +233,17 @@ impl ProcScanner {
         let mut claude_pids: Vec<i32> = raw_map
             .values()
             .filter(|p| {
-                p.comm == "claude"
-                    || (p.comm == "claude.exe"
-                        && p.cmd.contains("bg-spare")
-                        && !p.cmd.contains("bg-pty-host"))
+                if p.comm == "claude" {
+                    return true;
+                }
+                if p.comm == "claude.exe" && p.cmd.contains("bg-spare") && !p.cmd.contains("bg-pty-host") {
+                    // Only show real claimed background sessions, never idle pre-warmed spares
+                    if let Some(meta) = read_claude_session_meta(p.pid) {
+                        return !meta.is_spare;
+                    }
+                    return false;
+                }
+                false
             })
             .map(|p| p.pid)
             .collect();
@@ -271,21 +278,37 @@ impl ProcScanner {
                     })
                     .unwrap_or_else(|| "shell".to_string())
             };
-            let session = read_claude_session(*cpid, &p.cwd);
-            let proj = basename(&p.cwd);
-            let raw_title = if !session.title.is_empty() {
+            let meta = read_claude_session_meta(*cpid);
+            let real_cwd = meta
+                .as_ref()
+                .map(|m| m.cwd.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&p.cwd);
+            let session_id = meta.as_ref().map(|m| m.session_id.as_str()).unwrap_or("");
+            let session = read_claude_session(*cpid, real_cwd, session_id);
+            let proj = basename(real_cwd);
+            let meta_name = meta.as_ref().map(|m| m.name.as_str()).unwrap_or("");
+            let raw_title = if !meta_name.is_empty() {
+                meta_name.to_string()
+            } else if !session.title.is_empty() {
                 session.title.clone()
             } else if !proj.is_empty() {
                 proj
             } else {
                 format!("Session {cpid}")
             };
+            let mut session = session;
+            if let Some(m) = &meta {
+                if m.status == "waiting" && !m.waiting_for.is_empty() {
+                    session.latest_action = format!("WAITING: {}", m.waiting_for);
+                }
+            }
             claude_map.insert(
                 *cpid,
                 ClaudeInfo {
                     pid: *cpid,
                     ppid: p.ppid,
-                    cwd: p.cwd.clone(),
+                    cwd: real_cwd.to_string(),
                     display_name: format!("Claude · {raw_title}"),
                     uptime: fmt_duration(p.elapsed),
                     cpu_pct: p.cpu_pct,
@@ -669,28 +692,64 @@ fn read_tail_lines(path: &Path, max_bytes: u64) -> Option<(Vec<String>, f64)> {
     Some((lines, mtime))
 }
 
-fn read_claude_session(_pid: i32, cwd: &str) -> ClaudeSession {
+struct ClaudeSessionMeta {
+    session_id: String,
+    cwd: String,
+    name: String,
+    status: String,
+    waiting_for: String,
+    is_spare: bool,
+}
+
+fn read_claude_session_meta(pid: i32) -> Option<ClaudeSessionMeta> {
+    let home = dirs::home_dir()?;
+    let path = home.join(".claude/sessions").join(format!("{pid}.json"));
+    let raw = fs::read_to_string(path).ok()?;
+    let obj = serde_json::from_str::<Value>(&raw).ok()?;
+    Some(ClaudeSessionMeta {
+        session_id: obj.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        cwd: obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        name: obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        status: obj.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        waiting_for: obj.get("waitingFor").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        is_spare: obj.get("spare").and_then(|v| v.as_bool()).unwrap_or(false),
+    })
+}
+
+fn read_claude_session(_pid: i32, cwd: &str, session_id: &str) -> ClaudeSession {
     let Some(home) = dirs::home_dir() else {
         return ClaudeSession::default();
     };
     let proj_dir = home.join(".claude/projects").join(encode_cwd_for_claude(cwd));
-    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(&proj_dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                if let Ok(meta) = e.metadata() {
-                    if let Ok(mt) = meta.modified() {
-                        candidates.push((mt, p));
+    let exact_path = if !session_id.is_empty() {
+        let p = proj_dir.join(format!("{session_id}.jsonl"));
+        if p.is_file() { Some(p) } else { None }
+    } else {
+        None
+    };
+    let path_owned = if let Some(p) = exact_path {
+        p
+    } else {
+        let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&proj_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                    if let Ok(meta) = e.metadata() {
+                        if let Ok(mt) = meta.modified() {
+                            candidates.push((mt, p));
+                        }
                     }
                 }
             }
         }
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    let Some((_, path)) = candidates.first() else {
-        return ClaudeSession::default();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let Some((_, p)) = candidates.into_iter().next() else {
+            return ClaudeSession::default();
+        };
+        p
     };
+    let path = &path_owned;
     let Some((lines, mtime)) = read_tail_lines(path, 524_288) else {
         return ClaudeSession::default();
     };
