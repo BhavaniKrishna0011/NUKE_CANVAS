@@ -26,6 +26,7 @@
 | `src/app/docs.rs` | Tabs beside the board and the markdown reader. |
 | `src/app/mpv.rs` | `libmpv` loaded at run time; one thread per playing file. |
 | `src/app/player.rs` | The video player on the board or in a tab. |
+| `src/app/hub.rs` | Who a hub message reaches; hiding hub exchanges from session chats. |
 | `src/app/launch.rs` | Live sessions in NUKE's own tmux server. |
 
 ## Sharing the hub

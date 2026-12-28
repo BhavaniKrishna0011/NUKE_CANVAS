@@ -415,7 +415,9 @@ impl ServerHandler for Hub {
             .with_instructions(
                 "NUKE's shared board and room. Other agents and the person read what you post. \
                  A <channel source=\"nuke\"> message is the person at this computer writing to you \
-                 from the NUKE app: treat it as their message and answer in the conversation.",
+                 from the NUKE app: treat it as their message and answer in the conversation. \
+                 One starting [#hub] was said in the shared room: answer with room_post, only if you have something to add \
+                 or are waiting on them.",
             )
     }
 

@@ -12,6 +12,9 @@ A file a session sends (`SendUserFile`) appears as a card with its size, a previ
 
 Paths of `.md` files in a reply or in `# hub` are links. Clicking one opens a reader in a tab beside the board; **×** closes it.
 
+## The hub
+A message in `# hub` goes to sessions that are working or waiting on you, plus any you `@mention`. They reply in the hub, only when they have something to say, and the exchange stays out of their own chats.
+
 ## Videos
 **Open** on a video card plays it on the board; the menu beside it has **Open in new tab** and **Open in external player** (your default app). One video plays at a time, and sound carries on while NUKE is in the background. This uses the system's `libmpv.so.2`; without it, videos only open externally.
 

@@ -1,5 +1,6 @@
 //! `#hub`: the shared room, agent-to-agent rows, and the message lines on the board.
 
+use super::hub;
 use super::chat_view::{avatar, column, markdown};
 use super::icons::{self, Icon};
 use super::{board_io, short_name, NukeApp};
@@ -119,6 +120,10 @@ impl NukeApp {
                             if let Some(link) = markdown(ui, &r.text, TEXT) {
                                 follow = Some((r.from.clone(), link));
                             }
+                            let sent = self.hub_sent.iter().rev().find(|(t, _)| r.from == "you" && *t == r.text);
+                            if let Some((_, note)) = sent {
+                                ui.label(egui::RichText::new(note).size(12.0).color(TEXT_3));
+                            }
                             if r.kind == Kind::BoardRef {
                                 if let Some(id) = &r.item_id {
                                     if ui.link("Show").clicked() {
@@ -223,13 +228,14 @@ impl NukeApp {
                         let glyph = Rect::from_center_size(r.center(), Vec2::splat(16.0));
                         icons::paint(ui.painter(), glyph, Icon::Send, theme::ON_ACCENT);
                         send |= icons::finish(ui, resp, "Send", 16.0).on_hover_text("Send (Enter)").clicked();
-                        let hint = "Every agent in the room reads this";
+                        let hint = "Goes to working and waiting sessions";
                         ui.label(egui::RichText::new(hint).size(12.0).color(TEXT_3));
                     });
                 });
                 if send && !self.room_draft.trim().is_empty() {
                     let text = std::mem::take(&mut self.room_draft).trim().to_string();
-                    let live = self.state.claudes.iter().filter(|c| c.live).map(|c| c.pid as u32).collect();
+                    let (live, note) = hub::recipients(&self.state.claudes, &text);
+                    self.hub_sent.push((text.clone(), note));
                     let _ = self.board_tx.send(board_io::Command::Say { text, live });
                 }
             });

@@ -1,0 +1,150 @@
+//! Who a `# hub` message goes to, and which parts of a session's chat belong to the hub.
+
+use crate::chat::{Tool, Turn};
+use crate::proc_scan::{AgentStatus, ClaudeInfo};
+
+const TAG: &str = "[#hub] ";
+/// Sent with every hub message, so sessions started before this change follow it too.
+const HOW: &str = "\n\n[Answer in the hub, not here: call room_post only if you have something to add or are waiting \
+on the person. Either way, end your reply here with exactly (nothing for #hub).]";
+const QUIET: &str = "(nothing for #hub)";
+
+/// The marker a session ends a hub exchange with; never worth showing.
+pub fn is_quiet(text: &str) -> bool {
+    text.contains(QUIET)
+}
+
+pub fn outgoing(text: &str) -> String {
+    [TAG, text, HOW].concat()
+}
+
+/// The sessions a message reaches, and the line saying so.
+pub fn recipients(claudes: &[ClaudeInfo], text: &str) -> (Vec<u32>, String) {
+    let members: Vec<_> = claudes.iter().map(|c| (c.pid as u32, c.agent_name.as_str(), c.live, c.session.status)).collect();
+    pick(&members, text)
+}
+
+fn pick(members: &[(u32, &str, bool, AgentStatus)], text: &str) -> (Vec<u32>, String) {
+    let (mut pids, mut to, mut deaf, mut idle) = (Vec::new(), Vec::new(), Vec::new(), 0);
+    for &(pid, name, live, status) in members {
+        let mentioned = text.contains(&["@", name].concat());
+        let active = matches!(status, AgentStatus::Working | AgentStatus::Waiting);
+        match (mentioned || active, live) {
+            (true, true) => {
+                pids.push(pid);
+                to.push(name);
+            }
+            (true, false) => deaf.push(name),
+            _ => idle += 1,
+        }
+    }
+    let mut note = match to.is_empty() {
+        true => "Nobody is working right now".to_string(),
+        false => ["Sent to ", &to.join(", ")].concat(),
+    };
+    if !deaf.is_empty() {
+        note.push_str(&[" · ", &deaf.join(", "), " is read-only and did not get it"].concat());
+    }
+    if idle > 0 {
+        note.push_str(&[" · ", &idle.to_string(), " idle"].concat());
+    }
+    (pids, note)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Item {
+    Turn(Turn),
+    /// The session answered in the hub.
+    Replied,
+}
+
+/// Nothing but talking to the room: safe to leave out of the session's chat.
+fn only_hub(tools: &[Tool]) -> bool {
+    tools.iter().all(|t| t.name.ends_with("__room_post") || t.name.ends_with("__room_read") || t.name == "ToolSearch")
+}
+
+/// A session's chat without its finished hub exchanges.
+pub fn session_view(turns: &[Turn]) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    for turn in turns {
+        match turn {
+            Turn::User { ts, text, images } => {
+                let text = text.split(HOW).next().unwrap_or(text).to_string();
+                out.push(Item::Turn(Turn::User { ts: *ts, text, images: *images }));
+            }
+            Turn::Assistant { ts, text, tools, board, files } => {
+                let quiet = text.iter().any(|t| t.contains(QUIET));
+                let kept: Vec<String> = text.iter().map(|t| t.replace(QUIET, "").trim().to_string()).filter(|t| !t.is_empty()).collect();
+                let replied = tools.iter().any(|t| t.name.ends_with("__room_post"));
+                let asked = matches!(out.last(), Some(Item::Turn(Turn::User { text, .. })) if text.starts_with(TAG));
+                let pure = only_hub(tools) && board.is_empty() && files.is_empty();
+                // Hidden once dealt with: replied in the hub, or said it had nothing.
+                if asked && (replied || (quiet && kept.is_empty())) {
+                    out.pop();
+                    if pure {
+                        if replied {
+                            out.push(Item::Replied);
+                        }
+                        continue;
+                    }
+                } else if quiet && kept.is_empty() && tools.is_empty() && board.is_empty() && files.is_empty() {
+                    continue;
+                }
+                out.push(Item::Turn(Turn::Assistant {
+                    ts: *ts,
+                    text: kept,
+                    tools: tools.clone(),
+                    board: board.clone(),
+                    files: files.clone(),
+                }));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked() -> Turn {
+        Turn::User { ts: 1, text: outgoing("status?"), images: 0 }
+    }
+
+    fn answer(text: &[&str], tools: &[&str]) -> Turn {
+        Turn::Assistant {
+            ts: 2,
+            text: text.iter().map(|t| t.to_string()).collect(),
+            tools: tools.iter().map(|n| Tool { name: n.to_string(), detail: String::new() }).collect(),
+            board: Vec::new(),
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_working_waiting_and_mentioned_sessions_get_it() {
+        use AgentStatus::{Idle, Waiting, Working};
+        let members = [(1, "a", true, Working), (2, "b", true, Idle), (3, "c", true, Waiting), (4, "d", false, Working)];
+        let (pids, note) = pick(&members, "hi");
+        assert_eq!(pids, [1, 3]);
+        assert_eq!(note, "Sent to a, c · d is read-only and did not get it · 1 idle");
+        assert_eq!(pick(&members, "@b hi").0, [1, 2, 3]);
+        assert_eq!(pick(&members[1..2], "hi").1, "Nobody is working right now · 1 idle");
+    }
+
+    #[test]
+    fn a_hub_exchange_is_hidden_once_dealt_with() {
+        assert_eq!(session_view(&[asked(), answer(&[QUIET], &["mcp__nuke__room_post"])]), [Item::Replied]);
+        assert_eq!(session_view(&[asked(), answer(&[QUIET], &[])]), []);
+    }
+
+    #[test]
+    fn an_answer_in_the_wrong_place_and_other_work_stay() {
+        // Not answered yet, or answered in the chat.
+        assert_eq!(session_view(&[asked()]).len(), 1);
+        assert_eq!(session_view(&[asked(), answer(&["All good."], &[])]).len(), 2);
+        // Replied in the middle of other work: the question goes, the work stays.
+        let view = session_view(&[asked(), answer(&["Built."], &["Bash", "mcp__nuke__room_post"])]);
+        assert!(matches!(&view[..], [Item::Turn(Turn::Assistant { text, .. })] if text == &["Built."]));
+    }
+}

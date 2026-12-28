@@ -4,6 +4,7 @@ mod cards_view;
 mod docs;
 mod chat_view;
 mod files;
+mod hub;
 mod room_view;
 mod icons;
 mod launch;
@@ -380,6 +381,8 @@ pub struct NukeApp {
     cards_loaded: bool,
     previews: files::Previews,
     docs: docs::Docs,
+    /// Who each hub message of this run went to: (text, line).
+    hub_sent: Vec<(String, String)>,
     player: Option<player::Player>,
     composer_paste: PasteDetector,
     /// Where the person dragged things (see `layout`).
@@ -530,6 +533,7 @@ impl NukeApp {
             cards_loaded: false,
             previews: Default::default(),
             docs: Default::default(),
+            hub_sent: Vec::new(),
             player: None,
             composer_paste: Default::default(),
             layout: layout::Layout::open(crate::board::hub_dir().join("layout.json")),
@@ -4637,6 +4641,7 @@ mod tests {
             cards_loaded: false,
             previews: Default::default(),
             docs: Default::default(),
+            hub_sent: Vec::new(),
             player: None,
             composer_paste: Default::default(),
             layout: layout::Layout::default(),

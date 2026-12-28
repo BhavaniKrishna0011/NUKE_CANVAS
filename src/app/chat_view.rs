@@ -1,5 +1,6 @@
 //! The centre column for one session: messages, live status, waiting banner, message box.
 
+use super::hub;
 use super::PasteTrigger;
 use super::icons::{self, Icon};
 use super::room_view::Direct;
@@ -423,7 +424,14 @@ impl NukeApp {
             None => centred(ui, "No messages yet.".to_string()),
         }
         let mut show: Option<String> = None;
-        for (i, turn) in turns.iter().enumerate() {
+        for (i, item) in hub::session_view(&turns).iter().enumerate() {
+            let turn = match item {
+                hub::Item::Turn(turn) => turn,
+                hub::Item::Replied => {
+                    centred(ui, "Replied in # hub".to_string());
+                    continue;
+                }
+            };
             match turn {
                 Turn::User { text, images, .. } => {
                     let (attached, body) = split_attachments(text);
@@ -607,7 +615,7 @@ impl NukeApp {
         }
         // The agent's own last action reads better than a child process command line.
         let doing = Some(c.session.latest_action.clone())
-            .filter(|a| !a.is_empty())
+            .filter(|a| !a.is_empty() && !hub::is_quiet(a))
             .or_else(|| c.running_cmd.clone())
             .unwrap_or_else(|| "Working".to_string());
         ui.horizontal(|ui| {

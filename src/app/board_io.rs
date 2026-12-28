@@ -51,7 +51,7 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Rep
                 Ok(Command::Say { text, live }) => match room::post_in(&dir, "you", None, Kind::Text, &text, None) {
                     Ok(_) => {
                         for pid in live {
-                            let _ = inbox::post_in(&dir, pid, &["[#hub] ", &text].concat());
+                            let _ = inbox::post_in(&dir, pid, &super::hub::outgoing(&text));
                         }
                         continue;
                     }
