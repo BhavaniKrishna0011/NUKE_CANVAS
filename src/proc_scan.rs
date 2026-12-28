@@ -396,6 +396,9 @@ impl ProcScanner {
                 session.status = m.status;
                 session.status_updated_at_ms = m.status_updated_at_ms;
                 session.status_duration_secs = status_duration_secs(m.status_updated_at_ms, now_ms);
+                if m.status != AgentStatus::Waiting && subagents_active(transcript.as_deref(), now_ms / 1000.0) {
+                    session.status = AgentStatus::Working;
+                }
                 if m.status == AgentStatus::Waiting && !m.waiting_for.is_empty() {
                     session.waiting_for = m.waiting_for.clone();
                     session.latest_action = format!("WAITING: {}", m.waiting_for);
@@ -541,6 +544,14 @@ impl ProcScanner {
         }
         for c in claude_map.values_mut() {
             c.other_children.sort_by_key(|x| x.pid);
+        }
+
+        // A session whose `agy` subagents are busy is busy too.
+        for c in claude_map.values_mut() {
+            let delegating = c.agys.iter().any(|a| a.status == AgentStatus::Working);
+            if delegating && c.session.status != AgentStatus::Waiting {
+                c.session.status = AgentStatus::Working;
+            }
         }
 
         let mut claudes: Vec<ClaudeInfo> = claude_pids
@@ -1337,7 +1348,8 @@ struct ClaudeSessionMeta {
 
 pub fn parse_claude_status(s: &str) -> AgentStatus {
     match s.trim().to_ascii_lowercase().as_str() {
-        "busy" | "working" => AgentStatus::Working,
+        // `shell`: the reply is done but a background command is still running.
+        "busy" | "working" | "shell" => AgentStatus::Working,
         "waiting" => AgentStatus::Waiting,
         "idle" => AgentStatus::Idle,
         _ => AgentStatus::Unknown,
@@ -1367,6 +1379,15 @@ pub fn status_duration_secs(updated_ms: Option<f64>, now_ms: f64) -> Option<f64>
         return None;
     }
     Some(((now_ms - ts).max(0.0)) / 1000.0)
+}
+
+/// True if a subagent of this session wrote to its transcript in the last two minutes.
+fn subagents_active(transcript: Option<&Path>, now_epoch: f64) -> bool {
+    let Some(dir) = transcript.map(|t| t.with_extension("").join("subagents")) else { return false };
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    entries.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).any(|at| {
+        at.duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| now_epoch - t.as_secs_f64() < 120.0)
+    })
 }
 
 pub fn infer_agy_status(last_activity_epoch: Option<f64>, total_cpu_pct: f32, now_epoch: f64) -> AgentStatus {
@@ -1971,5 +1992,18 @@ mod tests {
 
         let no_cmd = SubtreeMetrics::default();
         assert_eq!(active_running_cmd(&no_cmd, AgentStatus::Working), None);
+    }
+
+    #[test]
+    fn background_jobs_and_fresh_subagents_count_as_working() {
+        assert_eq!(parse_claude_status("shell"), AgentStatus::Working);
+        let dir = std::env::temp_dir().join(nuke_desktop::board::new_id("nuke-sub"));
+        fs::create_dir_all(dir.join("s/subagents")).unwrap();
+        let transcript = dir.join("s.jsonl");
+        assert!(!subagents_active(Some(&transcript), now_epoch()));
+        fs::write(dir.join("s/subagents/agent-1.jsonl"), "{}").unwrap();
+        assert!(subagents_active(Some(&transcript), now_epoch()));
+        assert!(!subagents_active(Some(&transcript), now_epoch() + 600.0));
+        let _ = fs::remove_dir_all(dir);
     }
 }
