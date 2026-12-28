@@ -6,6 +6,46 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentStatus {
+    Working,
+    Waiting,
+    Idle,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitInfo {
+    pub toplevel: String,
+    pub branch: String,
+    pub dirty_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub model: String,
+    pub input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn context_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_input_tokens)
+            .saturating_add(self.cache_creation_input_tokens)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedFolderInfo {
+    pub toplevel: String,
+    pub session_names: Vec<String>,
+    pub primary_node_id: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MemoryInfo {
     pub total_gb: f32,
@@ -26,6 +66,11 @@ pub struct ClaudeSession {
     pub latest_action: String,
     pub last_ago: String,
     pub recent_actions: Vec<ActionItem>,
+    pub status: AgentStatus,
+    pub status_updated_at_ms: Option<f64>,
+    pub status_duration_secs: Option<f64>,
+    pub waiting_for: String,
+    pub usage: Option<TokenUsage>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,7 +91,14 @@ pub struct AgyInfo {
     pub uptime: String,
     pub cpu_pct: f32,
     pub mem_mb: f32,
+    pub total_cpu_pct: f32,
+    pub total_mem_mb: f32,
     pub cpu_hist: Vec<f32>,
+    pub status: AgentStatus,
+    pub status_duration_secs: Option<f64>,
+    pub running_cmd: Option<String>,
+    pub git: Option<GitInfo>,
+    pub collisions: Vec<String>,
     pub prompt: String,
     pub cmdline: String,
     pub latest_action: String,
@@ -62,8 +114,13 @@ pub struct ClaudeInfo {
     pub uptime: String,
     pub cpu_pct: f32,
     pub mem_mb: f32,
+    pub total_cpu_pct: f32,
+    pub total_mem_mb: f32,
     pub cpu_hist: Vec<f32>,
     pub terminal: String,
+    pub running_cmd: Option<String>,
+    pub git: Option<GitInfo>,
+    pub collisions: Vec<String>,
     pub session: ClaudeSession,
     pub agys: Vec<AgyInfo>,
     pub other_children: Vec<ChildProc>,
@@ -98,6 +155,7 @@ pub struct SystemState {
     pub claudes: Vec<ClaudeInfo>,
     pub orphan_agys: Vec<AgyInfo>,
     pub processes: Vec<ProcRow>,
+    pub shared_folders: Vec<SharedFolderInfo>,
 }
 
 #[derive(Clone, Debug)]
@@ -114,9 +172,16 @@ struct RawProc {
     mem_mb: f32,
 }
 
+#[derive(Clone, Debug)]
+struct CachedGit {
+    checked_at: f64,
+    info: Option<GitInfo>,
+}
+
 pub struct ProcScanner {
     prev_ticks: HashMap<i32, (u64, f64)>,
     cpu_hist: HashMap<i32, Vec<f32>>,
+    git_cache: HashMap<String, CachedGit>,
     clk_tck: f64,
     page_size: u64,
 }
@@ -132,6 +197,7 @@ impl ProcScanner {
         Self {
             prev_ticks: HashMap::new(),
             cpu_hist: HashMap::new(),
+            git_cache: HashMap::new(),
             clk_tck: 100.0,
             page_size: 4096,
         }
@@ -216,19 +282,6 @@ impl ProcScanner {
             }
         }
         self.prev_ticks.retain(|pid, _| alive.contains(pid));
-        for p in raw_map.values() {
-            if matches!(p.comm.as_str(), "claude" | "agy")
-                || (p.comm == "claude.exe" && p.cmd.contains("bg-spare") && !p.cmd.contains("bg-pty-host"))
-            {
-                let hist = self.cpu_hist.entry(p.pid).or_default();
-                hist.push(p.cpu_pct);
-                if hist.len() > 20 {
-                    let drop_n = hist.len() - 20;
-                    hist.drain(0..drop_n);
-                }
-            }
-        }
-        self.cpu_hist.retain(|pid, _| alive.contains(pid));
 
         let mut claude_pids: Vec<i32> = raw_map
             .values()
@@ -257,7 +310,29 @@ impl ProcScanner {
             .collect();
         agy_pids.sort();
 
+        let agent_set: HashSet<i32> = claude_set.iter().chain(agy_pids.iter()).copied().collect();
+        let mut children_map: HashMap<i32, Vec<i32>> = HashMap::new();
+        for p in raw_map.values() {
+            children_map.entry(p.ppid).or_default().push(p.pid);
+        }
+
+        let mut subtree_map: HashMap<i32, SubtreeMetrics> = HashMap::new();
+        for &apid in &agent_set {
+            let metrics = compute_subtree_metrics(apid, &raw_map, &children_map, &agent_set);
+            let hist = self.cpu_hist.entry(apid).or_default();
+            hist.push(metrics.total_cpu_pct);
+            if hist.len() > 20 {
+                let drop_n = hist.len() - 20;
+                hist.drain(0..drop_n);
+            }
+            subtree_map.insert(apid, metrics);
+        }
+        self.cpu_hist.retain(|pid, _| alive.contains(pid));
+
+        let now_ms = now * 1000.0;
         let mut claude_map: HashMap<i32, ClaudeInfo> = HashMap::new();
+        let mut cwds_to_check: HashSet<String> = HashSet::new();
+
         for cpid in &claude_pids {
             let p = &raw_map[cpid];
             let is_bg = p.comm == "claude.exe";
@@ -284,8 +359,11 @@ impl ProcScanner {
                 .map(|m| m.cwd.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&p.cwd);
+            if !real_cwd.is_empty() {
+                cwds_to_check.insert(real_cwd.to_string());
+            }
             let session_id = meta.as_ref().map(|m| m.session_id.as_str()).unwrap_or("");
-            let session = read_claude_session(*cpid, real_cwd, session_id);
+            let mut session = read_claude_session(*cpid, real_cwd, session_id);
             let proj = basename(real_cwd);
             let meta_name = meta.as_ref().map(|m| m.name.as_str()).unwrap_or("");
             let raw_title = if !meta_name.is_empty() {
@@ -297,12 +375,16 @@ impl ProcScanner {
             } else {
                 format!("Session {cpid}")
             };
-            let mut session = session;
             if let Some(m) = &meta {
-                if m.status == "waiting" && !m.waiting_for.is_empty() {
+                session.status = m.status;
+                session.status_updated_at_ms = m.status_updated_at_ms;
+                session.status_duration_secs = status_duration_secs(m.status_updated_at_ms, now_ms);
+                if m.status == AgentStatus::Waiting && !m.waiting_for.is_empty() {
+                    session.waiting_for = m.waiting_for.clone();
                     session.latest_action = format!("WAITING: {}", m.waiting_for);
                 }
             }
+            let sub = subtree_map.get(cpid).cloned().unwrap_or_default();
             claude_map.insert(
                 *cpid,
                 ClaudeInfo {
@@ -313,8 +395,13 @@ impl ProcScanner {
                     uptime: fmt_duration(p.elapsed),
                     cpu_pct: p.cpu_pct,
                     mem_mb: p.mem_mb,
+                    total_cpu_pct: sub.total_cpu_pct,
+                    total_mem_mb: sub.total_mem_mb,
                     cpu_hist: self.cpu_hist.get(cpid).cloned().unwrap_or_default(),
                     terminal,
+                    running_cmd: sub.running_cmd,
+                    git: None,
+                    collisions: Vec::new(),
                     session,
                     agys: Vec::new(),
                     other_children: Vec::new(),
@@ -348,11 +435,18 @@ impl ProcScanner {
                 "standalone-cli"
             };
 
-            let (latest_action, last_ago) = if role == "ide-hub" {
-                ("Antigravity IDE hub server".to_string(), String::new())
+            if !p.cwd.is_empty() && role != "ide-hub" {
+                cwds_to_check.insert(p.cwd.clone());
+            }
+
+            let (latest_action, last_ago, last_activity_epoch) = if role == "ide-hub" {
+                ("Antigravity IDE hub server".to_string(), String::new(), None)
             } else {
                 find_agy_activity(&prompt, p.start_epoch)
             };
+            let sub = subtree_map.get(apid).cloned().unwrap_or_default();
+            let status = infer_agy_status(last_activity_epoch, sub.total_cpu_pct, now);
+            let status_duration_secs = last_activity_epoch.map(|t| (now - t).max(0.0));
 
             let agy = AgyInfo {
                 pid: *apid,
@@ -364,7 +458,14 @@ impl ProcScanner {
                 uptime: fmt_duration(p.elapsed),
                 cpu_pct: p.cpu_pct,
                 mem_mb: p.mem_mb,
+                total_cpu_pct: sub.total_cpu_pct,
+                total_mem_mb: sub.total_mem_mb,
                 cpu_hist: self.cpu_hist.get(apid).cloned().unwrap_or_default(),
+                status,
+                status_duration_secs,
+                running_cmd: sub.running_cmd,
+                git: None,
+                collisions: Vec::new(),
                 prompt,
                 cmdline: truncate_chars(&p.cmd, 500),
                 latest_action,
@@ -377,6 +478,25 @@ impl ProcScanner {
                 }
             } else {
                 orphan_agys.push(agy);
+            }
+        }
+
+        let mut git_by_cwd: HashMap<String, Option<GitInfo>> = HashMap::new();
+        for cwd in cwds_to_check {
+            let info = self.get_git_info_cached(&cwd, now);
+            git_by_cwd.insert(cwd, info);
+        }
+        self.git_cache.retain(|_, v| (now - v.checked_at) < 300.0);
+
+        for c in claude_map.values_mut() {
+            c.git = git_by_cwd.get(&c.cwd).and_then(|g| g.clone());
+            for a in &mut c.agys {
+                a.git = git_by_cwd.get(&a.cwd).and_then(|g| g.clone());
+            }
+        }
+        for a in &mut orphan_agys {
+            if a.role != "ide-hub" {
+                a.git = git_by_cwd.get(&a.cwd).and_then(|g| g.clone());
             }
         }
 
@@ -401,6 +521,57 @@ impl ProcScanner {
             .filter_map(|id| claude_map.remove(id))
             .collect();
         claudes.sort_by_key(|c| c.pid);
+
+        let mut collision_inputs = Vec::new();
+        for c in &claudes {
+            let glabel = format!("{} (PID {})", c.display_name, c.pid);
+            if let Some(g) = &c.git {
+                collision_inputs.push(CollisionCandidate {
+                    node_id: format!("claude-{}", c.pid),
+                    group: AgentGroup::Claude(c.pid),
+                    group_label: glabel.clone(),
+                    toplevel: g.toplevel.clone(),
+                });
+            }
+            for a in &c.agys {
+                if let Some(g) = &a.git {
+                    collision_inputs.push(CollisionCandidate {
+                        node_id: format!("agy-{}", a.pid),
+                        group: AgentGroup::Claude(c.pid),
+                        group_label: glabel.clone(),
+                        toplevel: g.toplevel.clone(),
+                    });
+                }
+            }
+        }
+        for a in &orphan_agys {
+            if a.role == "standalone-cli" {
+                if let Some(g) = &a.git {
+                    collision_inputs.push(CollisionCandidate {
+                        node_id: format!("agy-{}", a.pid),
+                        group: AgentGroup::StandaloneAgy(a.pid),
+                        group_label: format!("{} (PID {})", a.display_name, a.pid),
+                        toplevel: g.toplevel.clone(),
+                    });
+                }
+            }
+        }
+        let (node_collisions, shared_folders) = compute_collisions(&collision_inputs);
+        for c in &mut claudes {
+            if let Some(cols) = node_collisions.get(&format!("claude-{}", c.pid)) {
+                c.collisions = cols.clone();
+            }
+            for a in &mut c.agys {
+                if let Some(cols) = node_collisions.get(&format!("agy-{}", a.pid)) {
+                    a.collisions = cols.clone();
+                }
+            }
+        }
+        for a in &mut orphan_agys {
+            if let Some(cols) = node_collisions.get(&format!("agy-{}", a.pid)) {
+                a.collisions = cols.clone();
+            }
+        }
 
         let mut processes: Vec<ProcRow> = raw_map
             .values()
@@ -454,7 +625,273 @@ impl ProcScanner {
             claudes,
             orphan_agys,
             processes,
+            shared_folders,
         }
+    }
+
+    fn get_git_info_cached(&mut self, cwd: &str, now: f64) -> Option<GitInfo> {
+        if let Some(cached) = self.git_cache.get(cwd) {
+            if (now - cached.checked_at) < 15.0 {
+                return cached.info.clone();
+            }
+        }
+        let info = query_git_info(cwd);
+        self.git_cache.insert(
+            cwd.to_string(),
+            CachedGit {
+                checked_at: now,
+                info: info.clone(),
+            },
+        );
+        info
+    }
+}
+
+fn query_git_info(cwd: &str) -> Option<GitInfo> {
+    if cwd.is_empty() || !Path::new(cwd).is_dir() {
+        return None;
+    }
+    let top_out = std::process::Command::new("git")
+        .args(["--no-optional-locks", "-C", cwd, "rev-parse", "--show-toplevel"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !top_out.status.success() {
+        return None;
+    }
+    let toplevel = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    if toplevel.is_empty() {
+        return None;
+    }
+    let st_out = std::process::Command::new("git")
+        .args(["--no-optional-locks", "-C", cwd, "status", "--porcelain=v1", "-b"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !st_out.status.success() {
+        return None;
+    }
+    let (branch, dirty_count) = parse_git_status_porcelain(&String::from_utf8_lossy(&st_out.stdout));
+    Some(GitInfo {
+        toplevel,
+        branch,
+        dirty_count,
+    })
+}
+
+pub fn parse_git_status_porcelain(output: &str) -> (String, usize) {
+    let mut branch = String::new();
+    let mut dirty_count = 0usize;
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            let b = if let Some(after) = rest.strip_prefix("No commits yet on ") {
+                after
+            } else if let Some(after) = rest.strip_prefix("Initial commit on ") {
+                after
+            } else if rest.starts_with("HEAD (no branch)") {
+                "HEAD"
+            } else {
+                rest
+            };
+            let b = b.split("...").next().unwrap_or(b);
+            let b = b.split(" [").next().unwrap_or(b).trim();
+            branch = b.to_string();
+        } else if !line.is_empty() {
+            dirty_count += 1;
+        }
+    }
+    if branch.is_empty() {
+        branch = "HEAD".to_string();
+    }
+    (branch, dirty_count)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum AgentGroup {
+    Claude(i32),
+    StandaloneAgy(i32),
+}
+
+#[derive(Clone, Debug)]
+struct CollisionCandidate {
+    node_id: String,
+    group: AgentGroup,
+    group_label: String,
+    toplevel: String,
+}
+
+fn compute_collisions(
+    candidates: &[CollisionCandidate],
+) -> (HashMap<String, Vec<String>>, Vec<SharedFolderInfo>) {
+    let mut by_top: HashMap<&str, Vec<&CollisionCandidate>> = HashMap::new();
+    for c in candidates {
+        if !c.toplevel.is_empty() {
+            by_top.entry(c.toplevel.as_str()).or_default().push(c);
+        }
+    }
+
+    let mut node_collisions: HashMap<String, Vec<String>> = HashMap::new();
+    let mut shared_folders: Vec<SharedFolderInfo> = Vec::new();
+
+    let mut tops: Vec<&str> = by_top.keys().copied().collect();
+    tops.sort();
+
+    for top in tops {
+        let entries = &by_top[top];
+        let mut group_labels: HashMap<&AgentGroup, String> = HashMap::new();
+        for e in entries {
+            group_labels
+                .entry(&e.group)
+                .or_insert_with(|| e.group_label.clone());
+        }
+        if group_labels.len() < 2 {
+            continue;
+        }
+
+        let mut all_names: Vec<String> = group_labels.values().cloned().collect();
+        all_names.sort();
+        let primary_node_id = entries
+            .first()
+            .map(|e| e.node_id.clone())
+            .unwrap_or_default();
+        shared_folders.push(SharedFolderInfo {
+            toplevel: top.to_string(),
+            session_names: all_names,
+            primary_node_id,
+        });
+
+        for e in entries {
+            let mut others: Vec<String> = group_labels
+                .iter()
+                .filter(|(g, _)| **g != &e.group)
+                .map(|(_, lbl)| lbl.clone())
+                .collect();
+            others.sort();
+            node_collisions
+                .entry(e.node_id.clone())
+                .or_default()
+                .extend(others);
+        }
+    }
+
+    for v in node_collisions.values_mut() {
+        v.sort();
+        v.dedup();
+    }
+
+    (node_collisions, shared_folders)
+}
+
+#[derive(Clone, Debug, Default)]
+struct SubtreeMetrics {
+    total_cpu_pct: f32,
+    total_mem_mb: f32,
+    running_cmd: Option<String>,
+}
+
+fn is_shell_wrapper(comm: &str) -> bool {
+    matches!(
+        comm,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "nu" | "ksh" | "tcsh" | "csh"
+    )
+}
+
+fn is_mcp_process(cmd: &str) -> bool {
+    cmd.to_ascii_lowercase().contains("mcp")
+}
+
+fn format_running_cmd(cmdline: &[String], comm: &str) -> String {
+    if cmdline.is_empty() {
+        return comm.to_string();
+    }
+    let bin = basename(&cmdline[0]);
+    let head = if bin.is_empty() {
+        cmdline[0].as_str()
+    } else {
+        bin.as_str()
+    };
+    let full = if cmdline.len() > 1 {
+        format!("{head} {}", cmdline[1..].join(" "))
+    } else {
+        head.to_string()
+    };
+    truncate_chars(&full, 80)
+}
+
+fn compute_subtree_metrics(
+    root_pid: i32,
+    raw_map: &HashMap<i32, RawProc>,
+    children_map: &HashMap<i32, Vec<i32>>,
+    agent_pids: &HashSet<i32>,
+) -> SubtreeMetrics {
+    let Some(root) = raw_map.get(&root_pid) else {
+        return SubtreeMetrics::default();
+    };
+    let mut total_cpu = root.cpu_pct;
+    let mut total_mem = root.mem_mb;
+    let mut visited = HashSet::new();
+    visited.insert(root_pid);
+
+    // (pid, in_mcp_subtree)
+    let mut stack: Vec<(i32, bool)> = children_map
+        .get(&root_pid)
+        .into_iter()
+        .flatten()
+        .map(|&cpid| (cpid, false))
+        .collect();
+
+    let mut non_agent_pids: HashSet<i32> = HashSet::new();
+    let mut non_mcp_descendants: Vec<(i32, &RawProc)> = Vec::new();
+
+    while let Some((pid, parent_mcp)) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        if agent_pids.contains(&pid) {
+            continue;
+        }
+        let Some(p) = raw_map.get(&pid) else {
+            continue;
+        };
+        total_cpu += p.cpu_pct;
+        total_mem += p.mem_mb;
+        non_agent_pids.insert(pid);
+        let in_mcp = parent_mcp || is_mcp_process(&p.cmd);
+        if !in_mcp {
+            non_mcp_descendants.push((pid, p));
+        }
+        if let Some(kids) = children_map.get(&pid) {
+            for &kid in kids {
+                stack.push((kid, in_mcp));
+            }
+        }
+    }
+
+    let best_leaf = non_mcp_descendants
+        .into_iter()
+        .filter(|(pid, p)| {
+            if is_shell_wrapper(&p.comm) {
+                return false;
+            }
+            let has_non_agent_child = children_map
+                .get(pid)
+                .is_some_and(|kids| kids.iter().any(|k| non_agent_pids.contains(k)));
+            !has_non_agent_child
+        })
+        .max_by(|(pid_a, a), (pid_b, b)| {
+            a.cpu_pct
+                .partial_cmp(&b.cpu_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| pid_a.cmp(pid_b))
+        })
+        .map(|(_, p)| format_running_cmd(&p.cmdline, &p.comm));
+
+    SubtreeMetrics {
+        total_cpu_pct: (total_cpu.min(9999.0) * 10.0).round() / 10.0,
+        total_mem_mb: (total_mem * 10.0).round() / 10.0,
+        running_cmd: best_leaf,
     }
 }
 
@@ -813,28 +1250,91 @@ pub fn list_saved_claude_sessions(limit: usize) -> Vec<SavedClaudeSession> {
     out
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
 struct ClaudeSessionMeta {
     session_id: String,
     cwd: String,
     name: String,
-    status: String,
+    status: AgentStatus,
+    status_updated_at_ms: Option<f64>,
     waiting_for: String,
     is_spare: bool,
+}
+
+pub fn parse_claude_status(s: &str) -> AgentStatus {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "busy" | "working" => AgentStatus::Working,
+        "waiting" => AgentStatus::Waiting,
+        "idle" => AgentStatus::Idle,
+        _ => AgentStatus::Unknown,
+    }
+}
+
+pub fn parse_status_updated_at_ms(val: Option<&Value>, now_ms: f64) -> Option<f64> {
+    let raw_num = val.and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    })?;
+    if !raw_num.is_finite() || raw_num <= 0.0 {
+        return None;
+    }
+    // Defensive guard if seconds were written instead of milliseconds
+    let ms = if now_ms >= 1e12 && (1e9..1e10).contains(&raw_num) {
+        raw_num * 1000.0
+    } else {
+        raw_num
+    };
+    Some(ms)
+}
+
+pub fn status_duration_secs(updated_ms: Option<f64>, now_ms: f64) -> Option<f64> {
+    let ts = updated_ms?;
+    if !ts.is_finite() || !now_ms.is_finite() {
+        return None;
+    }
+    Some(((now_ms - ts).max(0.0)) / 1000.0)
+}
+
+pub fn infer_agy_status(last_activity_epoch: Option<f64>, total_cpu_pct: f32, now_epoch: f64) -> AgentStatus {
+    let recent = last_activity_epoch.is_some_and(|t| t > 0.0 && (now_epoch - t) < 120.0);
+    if recent || total_cpu_pct > 1.0 {
+        AgentStatus::Working
+    } else {
+        AgentStatus::Idle
+    }
+}
+
+fn parse_claude_session_meta_str(raw: &str, now_ms: f64) -> Option<ClaudeSessionMeta> {
+    let obj = serde_json::from_str::<Value>(raw).ok()?;
+    let status = obj
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(parse_claude_status)
+        .unwrap_or(AgentStatus::Unknown);
+    let waiting_for = if status == AgentStatus::Waiting {
+        obj.get("waitingFor")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
+    Some(ClaudeSessionMeta {
+        session_id: obj.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        cwd: obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        name: obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        status,
+        status_updated_at_ms: parse_status_updated_at_ms(obj.get("statusUpdatedAt"), now_ms),
+        waiting_for,
+        is_spare: obj.get("spare").and_then(|v| v.as_bool()).unwrap_or(false),
+    })
 }
 
 fn read_claude_session_meta(pid: i32) -> Option<ClaudeSessionMeta> {
     let home = dirs::home_dir()?;
     let path = home.join(".claude/sessions").join(format!("{pid}.json"));
     let raw = fs::read_to_string(path).ok()?;
-    let obj = serde_json::from_str::<Value>(&raw).ok()?;
-    Some(ClaudeSessionMeta {
-        session_id: obj.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        cwd: obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        name: obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        status: obj.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        waiting_for: obj.get("waitingFor").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        is_spare: obj.get("spare").and_then(|v| v.as_bool()).unwrap_or(false),
-    })
+    parse_claude_session_meta_str(&raw, now_epoch() * 1000.0)
 }
 
 fn read_claude_session(_pid: i32, cwd: &str, session_id: &str) -> ClaudeSession {
@@ -874,16 +1374,22 @@ fn read_claude_session(_pid: i32, cwd: &str, session_id: &str) -> ClaudeSession 
     let Some((lines, mtime)) = read_tail_lines(path, 524_288) else {
         return ClaudeSession::default();
     };
+    parse_claude_transcript_lines(&lines, mtime)
+}
 
+pub fn parse_claude_transcript_lines(lines: &[String], mtime: f64) -> ClaudeSession {
     let mut title = String::new();
     let mut last_prompt = String::new();
     let mut last_ts = String::new();
     let mut actions = Vec::new();
+    let mut last_model = String::new();
+    let mut last_usage: Option<TokenUsage> = None;
 
-    for line in &lines {
+    for line in lines {
         let Ok(obj) = serde_json::from_str::<Value>(line) else { continue };
         let etype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let ts = obj.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
+        let is_sidechain = obj.get("isSidechain").and_then(|v| v.as_bool()).unwrap_or(false);
         if etype == "ai-title" {
             if let Some(t) = obj.get("aiTitle").and_then(|v| v.as_str()) {
                 title = t.to_string();
@@ -893,6 +1399,39 @@ fn read_claude_session(_pid: i32, cwd: &str, session_id: &str) -> ClaudeSession 
                 last_prompt = p.to_string();
             }
         } else if etype == "assistant" {
+            if !is_sidechain {
+                if let Some(msg) = obj.get("message") {
+                    if let Some(m) = msg.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        last_model = m.to_string();
+                    }
+                    if let Some(u) = msg.get("usage").and_then(|v| v.as_object()) {
+                        let has_any = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
+                            .iter()
+                            .any(|k| u.contains_key(*k));
+                        if has_any {
+                            let model = msg
+                                .get("model")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| last_model.clone());
+                            last_usage = Some(TokenUsage {
+                                model,
+                                input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                cache_read_input_tokens: u
+                                    .get("cache_read_input_tokens")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                                cache_creation_input_tokens: u
+                                    .get("cache_creation_input_tokens")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                                output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                            });
+                        }
+                    }
+                }
+            }
             if let Some(content) = obj.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_array()) {
                 for item in content {
                     let ct = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -954,6 +1493,11 @@ fn read_claude_session(_pid: i32, cwd: &str, session_id: &str) -> ClaudeSession 
         latest_action: truncate_chars(&latest_action, 240),
         last_ago: fmt_ago(last_epoch),
         recent_actions: actions,
+        status: AgentStatus::Unknown,
+        status_updated_at_ms: None,
+        status_duration_secs: None,
+        waiting_for: String::new(),
+        usage: last_usage,
     }
 }
 
@@ -972,13 +1516,13 @@ fn summarize_input(inp: Option<&Value>) -> String {
     String::new()
 }
 
-fn find_agy_activity(prompt: &str, start_epoch: f64) -> (String, String) {
+fn find_agy_activity(prompt: &str, start_epoch: f64) -> (String, String, Option<f64>) {
     let Some(home) = dirs::home_dir() else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), None);
     };
     let brain = home.join(".gemini/antigravity-cli/brain");
     let Ok(entries) = fs::read_dir(&brain) else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), None);
     };
     let mut dirs_vec: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
@@ -1044,10 +1588,10 @@ fn find_agy_activity(prompt: &str, start_epoch: f64) -> (String, String) {
     }
 
     let Some((_, tr_path)) = best else {
-        return ("Running…".to_string(), String::new());
+        return ("Running…".to_string(), String::new(), None);
     };
     let Some((lines, mt)) = read_tail_lines(&tr_path, 262_144) else {
-        return ("Running…".to_string(), String::new());
+        return ("Running…".to_string(), String::new(), None);
     };
 
     let mut latest = String::new();
@@ -1087,5 +1631,198 @@ fn find_agy_activity(prompt: &str, start_epoch: f64) -> (String, String) {
     if latest.is_empty() {
         latest = "Working…".to_string();
     }
-    (latest, fmt_ago(mt))
+    (latest, fmt_ago(mt), Some(mt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_raw(pid: i32, ppid: i32, comm: &str, cmdline: &[&str], cpu_pct: f32, mem_mb: f32) -> RawProc {
+        let cmdline_v: Vec<String> = cmdline.iter().map(|s| s.to_string()).collect();
+        let cmd = if cmdline_v.is_empty() {
+            format!("[{comm}]")
+        } else {
+            cmdline_v.join(" ")
+        };
+        RawProc {
+            pid,
+            ppid,
+            comm: comm.to_string(),
+            cmdline: cmdline_v,
+            cmd,
+            cwd: String::new(),
+            elapsed: 10.0,
+            start_epoch: 1000.0,
+            cpu_pct,
+            mem_mb,
+        }
+    }
+
+    #[test]
+    fn claude_session_meta_parses_status_and_handles_timestamps_defensively() {
+        let now_ms = 1_780_000_120_000.0;
+        let raw = r#"{
+            "sessionId": "abc-123",
+            "cwd": "/tmp/repo",
+            "name": "bugfixes",
+            "status": "waiting",
+            "statusUpdatedAt": 1780000000000,
+            "waitingFor": "permission to run cargo test"
+        }"#;
+        let meta = parse_claude_session_meta_str(raw, now_ms).unwrap();
+        assert_eq!(meta.status, AgentStatus::Waiting);
+        assert_eq!(meta.waiting_for, "permission to run cargo test");
+        assert_eq!(status_duration_secs(meta.status_updated_at_ms, now_ms), Some(120.0));
+
+        // Busy clears waitingFor even if stale in file
+        let busy_raw = r#"{"status": "busy", "statusUpdatedAt": "1780000100000", "waitingFor": "stale"}"#;
+        let busy = parse_claude_session_meta_str(busy_raw, now_ms).unwrap();
+        assert_eq!(busy.status, AgentStatus::Working);
+        assert_eq!(busy.waiting_for, "");
+        assert_eq!(status_duration_secs(busy.status_updated_at_ms, now_ms), Some(20.0));
+
+        // Future timestamp clamps to 0s instead of negative
+        let future_raw = r#"{"status": "idle", "statusUpdatedAt": 1780000999000}"#;
+        let future = parse_claude_session_meta_str(future_raw, now_ms).unwrap();
+        assert_eq!(future.status, AgentStatus::Idle);
+        assert_eq!(status_duration_secs(future.status_updated_at_ms, now_ms), Some(0.0));
+
+        // Missing/bad timestamp & unknown status
+        let bad_raw = r#"{"status": "starting", "statusUpdatedAt": -5}"#;
+        let bad = parse_claude_session_meta_str(bad_raw, now_ms).unwrap();
+        assert_eq!(bad.status, AgentStatus::Unknown);
+        assert_eq!(bad.status_updated_at_ms, None);
+        assert_eq!(status_duration_secs(bad.status_updated_at_ms, now_ms), None);
+
+        let null_ts = r#"{"status": "idle", "statusUpdatedAt": null}"#;
+        let n = parse_claude_session_meta_str(null_ts, now_ms).unwrap();
+        assert_eq!(n.status_updated_at_ms, None);
+    }
+
+    #[test]
+    fn infer_agy_status_uses_transcript_recency_or_cpu_never_waiting() {
+        let now = 10_000.0;
+        assert_eq!(infer_agy_status(Some(9_950.0), 0.1, now), AgentStatus::Working);
+        assert_eq!(infer_agy_status(Some(9_800.0), 2.5, now), AgentStatus::Working);
+        assert_eq!(infer_agy_status(Some(9_800.0), 1.0, now), AgentStatus::Idle);
+        assert_eq!(infer_agy_status(None, 0.4, now), AgentStatus::Idle);
+        assert_eq!(infer_agy_status(None, 5.0, now), AgentStatus::Working);
+    }
+
+    #[test]
+    fn parse_git_status_porcelain_handles_branches_and_dirty_count() {
+        let out = "## main...origin/main [ahead 1]\n M src/app.rs\n?? notes.txt\nA  Cargo.lock\n";
+        assert_eq!(parse_git_status_porcelain(out), ("main".to_string(), 3));
+
+        let clean = "## feat/cool-thing...origin/feat/cool-thing\n";
+        assert_eq!(parse_git_status_porcelain(clean), ("feat/cool-thing".to_string(), 0));
+
+        let init = "## No commits yet on main\n?? README.md\n";
+        assert_eq!(parse_git_status_porcelain(init), ("main".to_string(), 1));
+
+        let detached = "## HEAD (no branch)\n M a.txt\n";
+        assert_eq!(parse_git_status_porcelain(detached), ("HEAD".to_string(), 1));
+    }
+
+    #[test]
+    fn collision_detection_groups_claude_with_subagents_and_flags_independent_groups() {
+        // Same Claude + its own subagent in same repo -> NO collision
+        let same_group = vec![
+            CollisionCandidate {
+                node_id: "claude-1".into(),
+                group: AgentGroup::Claude(1),
+                group_label: "Claude · a (PID 1)".into(),
+                toplevel: "/repo/x".into(),
+            },
+            CollisionCandidate {
+                node_id: "agy-2".into(),
+                group: AgentGroup::Claude(1),
+                group_label: "Claude · a (PID 1)".into(),
+                toplevel: "/repo/x".into(),
+            },
+        ];
+        let (cols, shared) = compute_collisions(&same_group);
+        assert!(cols.is_empty());
+        assert!(shared.is_empty());
+
+        // Two independent groups (Claude 1 + subagent 2 vs orphan AGY 3) -> collision!
+        let two_groups = vec![
+            CollisionCandidate {
+                node_id: "claude-1".into(),
+                group: AgentGroup::Claude(1),
+                group_label: "Claude · a (PID 1)".into(),
+                toplevel: "/repo/x".into(),
+            },
+            CollisionCandidate {
+                node_id: "agy-2".into(),
+                group: AgentGroup::Claude(1),
+                group_label: "Claude · a (PID 1)".into(),
+                toplevel: "/repo/x".into(),
+            },
+            CollisionCandidate {
+                node_id: "agy-3".into(),
+                group: AgentGroup::StandaloneAgy(3),
+                group_label: "AGY CLI · x (PID 3)".into(),
+                toplevel: "/repo/x".into(),
+            },
+        ];
+        let (cols2, shared2) = compute_collisions(&two_groups);
+        assert_eq!(shared2.len(), 1);
+        assert_eq!(shared2[0].toplevel, "/repo/x");
+        assert_eq!(cols2["claude-1"], vec!["AGY CLI · x (PID 3)".to_string()]);
+        assert_eq!(cols2["agy-2"], vec!["AGY CLI · x (PID 3)".to_string()]);
+        assert_eq!(cols2["agy-3"], vec!["Claude · a (PID 1)".to_string()]);
+    }
+
+    #[test]
+    fn parse_claude_transcript_lines_extracts_last_non_sidechain_usage() {
+        let lines = vec![
+            r#"{"type":"assistant","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":100,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,"output_tokens":50},"content":[{"type":"text","text":"hi"}]}}"#.to_string(),
+            r#"{"type":"assistant","isSidechain":true,"message":{"model":"claude-haiku-4-5","usage":{"input_tokens":99999,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":10},"content":[{"type":"text","text":"side"}]}}"#.to_string(),
+            r#"{"type":"assistant","message":{"model":"claude-opus-4-6","usage":{"input_tokens":1200,"cache_read_input_tokens":135000,"cache_creation_input_tokens":6150,"output_tokens":840},"content":[{"type":"text","text":"done"}]}}"#.to_string(),
+            r#"{"type":"assistant","message":{"model":"claude-opus-4-6","content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}"#.to_string(),
+        ];
+        let session = parse_claude_transcript_lines(&lines, 1000.0);
+        let usage = session.usage.expect("usage should be present");
+        assert_eq!(usage.model, "claude-opus-4-6");
+        assert_eq!(usage.input_tokens, 1200);
+        assert_eq!(usage.cache_read_input_tokens, 135_000);
+        assert_eq!(usage.cache_creation_input_tokens, 6_150);
+        assert_eq!(usage.output_tokens, 840);
+        assert_eq!(usage.context_tokens(), 142_350);
+    }
+
+    #[test]
+    fn subtree_metrics_excludes_descendant_agents_and_picks_meaningful_running_leaf() {
+        let mut raw_map = HashMap::new();
+        // Claude (10) -> bash (11) -> cargo test (12)
+        // Claude (10) -> mcp-server (13) -> node helper (14)
+        // Claude (10) -> AGY subagent (20) -> cargo build (21)
+        raw_map.insert(10, mk_raw(10, 1, "claude", &["claude"], 2.0, 100.0));
+        raw_map.insert(11, mk_raw(11, 10, "bash", &["bash", "-c", "cargo test"], 0.1, 5.0));
+        raw_map.insert(12, mk_raw(12, 11, "cargo", &["/home/u/.cargo/bin/cargo", "test"], 45.0, 200.0));
+        raw_map.insert(13, mk_raw(13, 10, "node", &["node", "/opt/mcp-server/index.js"], 1.0, 50.0));
+        raw_map.insert(14, mk_raw(14, 13, "python3", &["python3", "helper.py"], 80.0, 40.0));
+        raw_map.insert(20, mk_raw(20, 10, "agy", &["agy", "-p", "sub"], 3.0, 90.0));
+        raw_map.insert(21, mk_raw(21, 20, "cargo", &["/usr/bin/cargo", "build"], 90.0, 300.0));
+
+        let mut children_map: HashMap<i32, Vec<i32>> = HashMap::new();
+        for p in raw_map.values() {
+            children_map.entry(p.ppid).or_default().push(p.pid);
+        }
+        let agent_pids: HashSet<i32> = [10, 20].into_iter().collect();
+
+        let m_claude = compute_subtree_metrics(10, &raw_map, &children_map, &agent_pids);
+        // Includes 10, 11, 12, 13, 14; excludes 20 and 21
+        assert!((m_claude.total_cpu_pct - 128.1).abs() < 0.05);
+        assert!((m_claude.total_mem_mb - 395.0).abs() < 0.05);
+        // Skips MCP subtree (13, 14) and shell wrapper (11), picks cargo test (12)
+        assert_eq!(m_claude.running_cmd.as_deref(), Some("cargo test"));
+
+        let m_agy = compute_subtree_metrics(20, &raw_map, &children_map, &agent_pids);
+        assert!((m_agy.total_cpu_pct - 93.0).abs() < 0.05);
+        assert!((m_agy.total_mem_mb - 390.0).abs() < 0.05);
+        assert_eq!(m_agy.running_cmd.as_deref(), Some("cargo build"));
+    }
 }

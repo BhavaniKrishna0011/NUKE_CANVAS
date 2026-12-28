@@ -1,5 +1,8 @@
 use crate::board::{self, BoardItem};
-use crate::proc_scan::{list_saved_claude_sessions, ProcScanner, SavedClaudeSession, SystemState};
+use crate::proc_scan::{
+    list_saved_claude_sessions, AgentStatus, ClaudeInfo, ProcScanner, SavedClaudeSession,
+    SystemState,
+};
 use egui::{
     Align2, Color32, ColorImage, CursorIcon, FontId, Key, Painter, Pos2, Rect,
     Rounding, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
@@ -27,6 +30,9 @@ const AGY: Color32 = Color32::from_rgb(0x4b, 0xa3, 0xe3);
 const CLI: Color32 = Color32::from_rgb(0x40, 0xb8, 0x83);
 const IDE: Color32 = Color32::from_rgb(0x9b, 0x87, 0xf5);
 const OK: Color32 = Color32::from_rgb(0x3d, 0xbb, 0x7d);
+const AMBER: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+const WARN_RED: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
+const GRAY_DOT: Color32 = Color32::from_rgb(0x78, 0x7d, 0x85);
 
 const PALETTE: [&str; 5] = ["#9aa0a6", "#ff6d5a", "#e5933c", "#4ba3e3", "#40b883"];
 
@@ -72,7 +78,11 @@ struct FlowNode {
     kind: NodeKind,
     title: String,
     sub: String,
+    meta_status: Option<(AgentStatus, String)>,
+    meta_git: Option<(String, usize, bool)>,
+    meta_ctx: Option<String>,
     foot: String,
+    foot_is_running: bool,
     badge: &'static str,
     accent: Color32,
     has_in: bool,
@@ -365,6 +375,12 @@ pub struct NukeApp {
     confirm_kill: Option<(i32, Instant)>,
     confirm_del_board: Option<(String, Instant)>,
     anim_start: Instant,
+    notify_enabled: bool,
+    has_completed_initial_scan: bool,
+    prev_waiting_pids: HashSet<i32>,
+    last_need_you_pid: Option<i32>,
+    last_shared_node_id: Option<String>,
+    pending_center_node: Option<String>,
 
     // Table state
     search: String,
@@ -457,6 +473,12 @@ impl NukeApp {
             confirm_kill: None,
             confirm_del_board: None,
             anim_start: Instant::now(),
+            notify_enabled: true,
+            has_completed_initial_scan: false,
+            prev_waiting_pids: HashSet::new(),
+            last_need_you_pid: None,
+            last_shared_node_id: None,
+            pending_center_node: None,
             search: String::new(),
             role_filter: 0,
             sort_col: SortCol::Cpu,
@@ -631,6 +653,20 @@ impl NukeApp {
             latest = Some(s);
         }
         if let Some(s) = latest {
+            let (notify_indices, next_waiting) = detect_newly_waiting_pids(
+                &s.claudes,
+                &self.prev_waiting_pids,
+                self.has_completed_initial_scan,
+            );
+            self.prev_waiting_pids = next_waiting;
+            self.has_completed_initial_scan = true;
+            if self.notify_enabled {
+                for idx in notify_indices {
+                    if let Some(c) = s.claudes.get(idx) {
+                        send_waiting_notification(&c.display_name, &c.session.waiting_for, &c.cwd);
+                    }
+                }
+            }
             self.state = s;
             self.scan_in_flight = false;
             self.rebuild_graph();
@@ -648,7 +684,11 @@ impl NukeApp {
             kind: NodeKind::Root,
             title: format!("Laptop · {}", s.hostname),
             sub: format!("{} procs · load {:.2}", s.total_procs, s.loadavg[0]),
+            meta_status: None,
+            meta_git: None,
+            meta_ctx: None,
             foot: format!("{:.1}/{:.1}G RAM", s.memory.used_gb, s.memory.total_gb),
+            foot_is_running: false,
             badge: "HOST",
             accent: MUTED,
             has_in: false,
@@ -660,23 +700,39 @@ impl NukeApp {
 
         for (ci, c) in s.claudes.iter().enumerate() {
             let cid = format!("claude-{}", c.pid);
-            let foot = if !c.session.last_prompt.is_empty() {
-                c.session.last_prompt.clone()
+            let (foot, foot_is_running) = if let Some(cmd) = &c.running_cmd {
+                (format!("▶ {cmd}"), true)
+            } else if !c.session.last_prompt.is_empty() {
+                (c.session.last_prompt.clone(), false)
             } else {
-                c.session.latest_action.clone()
+                (c.session.latest_action.clone(), false)
             };
+            let status_lbl = fmt_status_label(c.session.status, c.session.status_duration_secs);
+            let meta_git = c
+                .git
+                .as_ref()
+                .map(|g| (g.branch.clone(), g.dirty_count, !c.collisions.is_empty()));
+            let meta_ctx = c
+                .session
+                .usage
+                .as_ref()
+                .map(|u| fmt_ctx_tokens(u.context_tokens()));
             nodes.push(FlowNode {
                 id: cid.clone(),
                 kind: NodeKind::Claude(ci),
                 title: c.display_name.clone(),
-                sub: format!("{} · {:.1}% · {:.0}M", c.pid, c.cpu_pct, c.mem_mb),
+                sub: format!("{} · {:.1}% · {:.0}M", c.pid, c.total_cpu_pct, c.total_mem_mb),
+                meta_status: Some((c.session.status, status_lbl)),
+                meta_git,
+                meta_ctx,
                 foot,
+                foot_is_running,
                 badge: "C",
                 accent: CLAUDE,
                 has_in: true,
                 has_out: true,
                 parent_id: None,
-                size: Vec2::new(248.0, 82.0),
+                size: Vec2::new(276.0, 100.0),
                 cpu_hist: c.cpu_hist.clone(),
             });
             edges.push(FlowEdge {
@@ -690,23 +746,34 @@ impl NukeApp {
 
             for (ai, a) in c.agys.iter().enumerate() {
                 let aid = format!("agy-{}", a.pid);
-                let foot = if !a.latest_action.is_empty() {
-                    a.latest_action.clone()
+                let (foot, foot_is_running) = if let Some(cmd) = &a.running_cmd {
+                    (format!("▶ {cmd}"), true)
+                } else if !a.latest_action.is_empty() {
+                    (a.latest_action.clone(), false)
                 } else {
-                    a.prompt.clone()
+                    (a.prompt.clone(), false)
                 };
+                let status_lbl = fmt_status_label(a.status, a.status_duration_secs);
+                let meta_git = a
+                    .git
+                    .as_ref()
+                    .map(|g| (g.branch.clone(), g.dirty_count, !a.collisions.is_empty()));
                 nodes.push(FlowNode {
                     id: aid.clone(),
                     kind: NodeKind::AgySub(ci, ai),
                     title: a.display_name.clone(),
-                    sub: format!("{} · {:.1}% · {:.0}M", a.pid, a.cpu_pct, a.mem_mb),
+                    sub: format!("{} · {:.1}% · {:.0}M", a.pid, a.total_cpu_pct, a.total_mem_mb),
+                    meta_status: Some((a.status, status_lbl)),
+                    meta_git,
+                    meta_ctx: None,
                     foot,
+                    foot_is_running,
                     badge: "A",
                     accent: AGY,
                     has_in: true,
                     has_out: false,
                     parent_id: Some(cid.clone()),
-                    size: Vec2::new(246.0, 82.0),
+                    size: Vec2::new(276.0, 100.0),
                     cpu_hist: a.cpu_hist.clone(),
                 });
                 edges.push(FlowEdge {
@@ -733,7 +800,11 @@ impl NukeApp {
                     kind: NodeKind::Children(ci),
                     title: format!("MCP & Wrappers ({})", c.other_children.len()),
                     sub: names,
+                    meta_status: None,
+                    meta_git: None,
+                    meta_ctx: None,
                     foot: String::new(),
+                    foot_is_running: false,
                     badge: "MCP",
                     accent: MUTED,
                     has_in: true,
@@ -756,18 +827,32 @@ impl NukeApp {
         for (oi, a) in s.orphan_agys.iter().enumerate() {
             let is_ide = a.role == "ide-hub";
             let oid = format!("agy-{}", a.pid);
+            let (foot, foot_is_running) = if let Some(cmd) = &a.running_cmd {
+                (format!("▶ {cmd}"), true)
+            } else {
+                (a.cwd.clone(), false)
+            };
+            let status_lbl = fmt_status_label(a.status, a.status_duration_secs);
+            let meta_git = a
+                .git
+                .as_ref()
+                .map(|g| (g.branch.clone(), g.dirty_count, !a.collisions.is_empty()));
             nodes.push(FlowNode {
                 id: oid.clone(),
                 kind: NodeKind::AgyOrphan(oi),
                 title: a.display_name.clone(),
-                sub: format!("{} · {:.1}% · {:.0}M", a.pid, a.cpu_pct, a.mem_mb),
-                foot: a.cwd.clone(),
+                sub: format!("{} · {:.1}% · {:.0}M", a.pid, a.total_cpu_pct, a.total_mem_mb),
+                meta_status: Some((a.status, status_lbl)),
+                meta_git,
+                meta_ctx: None,
+                foot,
+                foot_is_running,
                 badge: if is_ide { "IDE" } else { ">_" },
                 accent: if is_ide { IDE } else { CLI },
                 has_in: true,
                 has_out: false,
                 parent_id: None,
-                size: Vec2::new(236.0, 78.0),
+                size: Vec2::new(276.0, 100.0),
                 cpu_hist: a.cpu_hist.clone(),
             });
             edges.push(FlowEdge {
@@ -785,8 +870,8 @@ impl NukeApp {
     }
 
     fn auto_layout(&mut self, force: bool) {
-        let col_x = [80.0, 400.0, 730.0];
-        let gap_y = 122.0;
+        let col_x = [80.0, 400.0, 770.0];
+        let gap_y = 136.0;
 
         let mid_ids: Vec<String> = self
             .graph_nodes
@@ -1609,10 +1694,95 @@ impl NukeApp {
                                 .color(if active { TEXT } else { MUTED }),
                         )
                         .fill(if active { BG_NODE } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0, if active { BORDER } else { Color32::TRANSPARENT }))
+                        .stroke(Stroke::new(1.0_f32, if active { BORDER } else { Color32::TRANSPARENT }))
                         .rounding(Rounding::same(5.0));
                         if ui.add(btn).clicked() {
                             self.tab = t;
+                        }
+                    }
+
+                    let waiting_list = waiting_claudes_sorted(&self.state.claudes);
+                    if !waiting_list.is_empty() {
+                        ui.add_space(6.0);
+                        let n = waiting_list.len();
+                        let need_btn = egui::Button::new(
+                            egui::RichText::new(format!("{n} need you"))
+                                .strong()
+                                .size(11.5)
+                                .color(Color32::from_rgb(0x14, 0x15, 0x18)),
+                        )
+                        .fill(AMBER)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(5.0));
+                        if ui
+                            .add(need_btn)
+                            .on_hover_text("Select & focus longest-waiting Claude (click again to cycle)")
+                            .clicked()
+                        {
+                            let ordered_pids: Vec<i32> = waiting_list.iter().map(|w| w.0).collect();
+                            let sel_nid = match &self.selection {
+                                Some(Selection::Node(id)) => Some(id.as_str()),
+                                _ => None,
+                            };
+                            if let Some(pid) = pick_next_waiting_pid(&ordered_pids, sel_nid, self.last_need_you_pid) {
+                                if let Some((_, cwd)) = waiting_list.iter().find(|w| w.0 == pid) {
+                                    let cwd = cwd.clone();
+                                    let nid = format!("claude-{pid}");
+                                    self.last_need_you_pid = Some(pid);
+                                    self.selected_items.clear();
+                                    self.selection = Some(Selection::Node(nid.clone()));
+                                    self.tab = Tab::Canvas;
+                                    self.pending_center_node = Some(nid);
+                                    self.open_in_kitty(pid, &cwd, true);
+                                }
+                            }
+                        }
+                    }
+
+                    if !self.state.shared_folders.is_empty() {
+                        ui.add_space(4.0);
+                        let sf_count = self.state.shared_folders.len();
+                        let sf_lbl = if sf_count == 1 {
+                            "⚠ Shared folder".to_string()
+                        } else {
+                            format!("⚠ {sf_count} shared folders")
+                        };
+                        let tip = self
+                            .state
+                            .shared_folders
+                            .iter()
+                            .map(|sf| format!("{}: {}", sf.toplevel, sf.session_names.join(", ")))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let sf_btn = egui::Button::new(
+                            egui::RichText::new(sf_lbl).strong().size(11.5).color(WARN_RED),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(WARN_RED.r(), WARN_RED.g(), WARN_RED.b(), 28))
+                        .stroke(Stroke::new(1.0_f32, WARN_RED))
+                        .rounding(Rounding::same(5.0));
+                        if ui.add(sf_btn).on_hover_text(tip).clicked() {
+                            let colliding_ids: Vec<String> = self
+                                .graph_nodes
+                                .iter()
+                                .filter(|n| n.meta_git.as_ref().is_some_and(|(_, _, col)| *col))
+                                .map(|n| n.id.clone())
+                                .collect();
+                            if !colliding_ids.is_empty() {
+                                let next_id = if let Some(prev) = &self.last_shared_node_id {
+                                    if let Some(pos) = colliding_ids.iter().position(|id| id == prev) {
+                                        colliding_ids[(pos + 1) % colliding_ids.len()].clone()
+                                    } else {
+                                        colliding_ids[0].clone()
+                                    }
+                                } else {
+                                    colliding_ids[0].clone()
+                                };
+                                self.last_shared_node_id = Some(next_id.clone());
+                                self.selected_items.clear();
+                                self.selection = Some(Selection::Node(next_id.clone()));
+                                self.tab = Tab::Canvas;
+                                self.pending_center_node = Some(next_id);
+                            }
                         }
                     }
 
@@ -1623,10 +1793,26 @@ impl NukeApp {
                                 .color(if self.show_inspector { TEXT } else { MUTED }),
                         )
                         .fill(if self.show_inspector { BG_NODE } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0, BORDER))
+                        .stroke(Stroke::new(1.0_f32, BORDER))
                         .rounding(Rounding::same(5.0));
                         if ui.add(ins_btn).clicked() {
                             self.show_inspector = !self.show_inspector;
+                        }
+
+                        let notify_btn = egui::Button::new(
+                            egui::RichText::new(if self.notify_enabled { "Notify" } else { "Notify Off" })
+                                .size(11.5)
+                                .color(if self.notify_enabled { OK } else { MUTED }),
+                        )
+                        .fill(if self.notify_enabled { BG_NODE } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0_f32, if self.notify_enabled { BORDER_STRONG } else { BORDER }))
+                        .rounding(Rounding::same(5.0));
+                        if ui
+                            .add(notify_btn)
+                            .on_hover_text("Send desktop notification when a Claude session enters waiting")
+                            .clicked()
+                        {
+                            self.notify_enabled = !self.notify_enabled;
                         }
 
                         if ui.button("Refresh").clicked() {
@@ -1831,12 +2017,74 @@ impl NukeApp {
             }
             NodeKind::Claude(ci) => {
                 if let Some(c) = self.state.claudes.get(*ci) {
+                    let st_label = fmt_status_label(c.session.status, c.session.status_duration_secs);
+                    kv_row_colored(ui, "Status", &st_label, status_color(c.session.status));
+                    if !c.session.waiting_for.is_empty() {
+                        ui.add_space(4.0);
+                        section_box_accent(ui, "Waiting For", &c.session.waiting_for, AMBER);
+                        ui.add_space(4.0);
+                    }
                     kv_row(ui, "PID", &c.pid.to_string());
                     kv_row(ui, "PPID", &c.ppid.to_string());
-                    kv_row(ui, "CPU/RAM", &format!("{:.1}% / {:.1} MB", c.cpu_pct, c.mem_mb));
+                    kv_row(ui, "Total", &format!("{:.1}% / {:.1} MB", c.total_cpu_pct, c.total_mem_mb));
+                    kv_row(ui, "Own", &format!("{:.1}% / {:.1} MB", c.cpu_pct, c.mem_mb));
                     kv_row(ui, "Uptime", &c.uptime);
                     kv_row(ui, "Terminal", &c.terminal);
                     kv_row(ui, "CWD", &c.cwd);
+                    if let Some(g) = &c.git {
+                        let gstr = if g.dirty_count > 0 {
+                            format!("{} ●{}", g.branch, g.dirty_count)
+                        } else {
+                            format!("{} (clean)", g.branch)
+                        };
+                        kv_row_colored(
+                            ui,
+                            "Git",
+                            &gstr,
+                            if !c.collisions.is_empty() {
+                                WARN_RED
+                            } else if g.dirty_count > 0 {
+                                AMBER
+                            } else {
+                                TEXT
+                            },
+                        );
+                        kv_row(ui, "Worktree", &g.toplevel);
+                    }
+                    if !c.collisions.is_empty() {
+                        ui.add_space(6.0);
+                        section_box_accent(
+                            ui,
+                            "Shared Folder Collision",
+                            &c.collisions.join("\n"),
+                            WARN_RED,
+                        );
+                    }
+                    if let Some(cmd) = &c.running_cmd {
+                        ui.add_space(6.0);
+                        section_box_accent(ui, "Running", cmd, OK);
+                    }
+                    if let Some(u) = &c.session.usage {
+                        ui.add_space(6.0);
+                        kv_row(ui, "Model", if u.model.is_empty() { "—" } else { &u.model });
+                        kv_row(
+                            ui,
+                            "Context",
+                            &format!(
+                                "{} ({})",
+                                fmt_tokens_commas(u.context_tokens()),
+                                fmt_ctx_tokens(u.context_tokens())
+                            ),
+                        );
+                        let breakdown = format!(
+                            "in {} · cache_r {} · cache_c {} · out {}",
+                            fmt_tokens_commas(u.input_tokens),
+                            fmt_tokens_commas(u.cache_read_input_tokens),
+                            fmt_tokens_commas(u.cache_creation_input_tokens),
+                            fmt_tokens_commas(u.output_tokens)
+                        );
+                        section_box(ui, "Tokens", &breakdown);
+                    }
                     kv_row(ui, "AGYs", &c.agys.len().to_string());
                     ui.add_space(8.0);
                     section_box(ui, "Prompt", &c.session.last_prompt);
@@ -1853,7 +2101,7 @@ impl NukeApp {
                         for act in &c.session.recent_actions {
                             egui::Frame::none()
                                 .fill(BG_INPUT)
-                                .stroke(Stroke::new(1.0, BORDER))
+                                .stroke(Stroke::new(1.0_f32, BORDER))
                                 .rounding(Rounding::same(4.0))
                                 .inner_margin(egui::Margin::symmetric(7.0, 5.0))
                                 .show(ui, |ui| {
@@ -2118,9 +2366,12 @@ impl NukeApp {
             .frame(egui::Frame::none().fill(BG_CANVAS))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                if !self.initialized_fit {
+                if !self.initialized_fit && self.has_completed_initial_scan {
                     self.initialized_fit = true;
                     self.fit_view(rect);
+                }
+                if let Some(nid) = self.pending_center_node.take() {
+                    self.center_on_node(rect, &nid);
                 }
 
                 self.handle_shortcuts(ctx, rect);
@@ -2176,8 +2427,9 @@ impl NukeApp {
                 }
 
                 // 3. Process edges & nodes
+                let focused = ctx.input(|i| i.focused);
                 self.paint_edges(&painter, rect);
-                self.paint_nodes(&painter, rect);
+                self.paint_nodes(&painter, rect, focused);
 
                 // 4. Foreground drawings (images, notes, arrows, pen, text)
                 for item in &self.items.clone() {
@@ -2821,11 +3073,35 @@ impl NukeApp {
         }
     }
 
-    fn paint_nodes(&self, painter: &Painter, canvas_rect: Rect) {
+    fn center_on_node(&mut self, canvas_rect: Rect, nid: &str) {
+        let Some(pos) = self.node_positions.get(nid).copied() else {
+            return;
+        };
+        let size = self
+            .graph_nodes
+            .iter()
+            .find(|n| n.id == nid)
+            .map(|n| n.size)
+            .unwrap_or(Vec2::new(276.0, 100.0));
+        let wc = pos + size * 0.5;
+        self.zoom = self.zoom.max(0.75);
+        self.pan = Vec2::new(
+            canvas_rect.width() * 0.5 - wc.x * self.zoom,
+            canvas_rect.height() * 0.5 - wc.y * self.zoom,
+        );
+    }
+
+    fn paint_nodes(&self, painter: &Painter, canvas_rect: Rect, focused: bool) {
         let sel_node = match &self.selection {
             Some(Selection::Node(id)) => Some(id.as_str()),
             _ => None,
         };
+        let pulse_phase = if focused {
+            (self.anim_start.elapsed().as_secs_f32() * 3.5).sin() * 0.5 + 0.5
+        } else {
+            0.5
+        };
+
         for n in &self.graph_nodes {
             let Some(wp) = self.node_positions.get(&n.id) else {
                 continue;
@@ -2837,12 +3113,24 @@ impl NukeApp {
                 continue;
             }
             let selected = sel_node == Some(n.id.as_str());
+            let has_collision = n.meta_git.as_ref().is_some_and(|(_, _, col)| *col);
             let rounding = Rounding::same(8.0 * self.zoom);
 
             painter.rect_filled(nr, rounding, BG_NODE);
-            let border_col = if selected { N8N } else { BORDER };
-            let border_w = if selected { 2.0 } else { 1.3 };
-            painter.rect_stroke(nr, rounding, Stroke::new(border_w, border_col));
+            if has_collision {
+                painter.rect_stroke(nr, rounding, Stroke::new(2.0_f32, WARN_RED));
+                if selected {
+                    painter.rect_stroke(
+                        nr.expand(3.0_f32),
+                        Rounding::same(10.0 * self.zoom),
+                        Stroke::new(1.8_f32, N8N),
+                    );
+                }
+            } else {
+                let border_col = if selected { N8N } else { BORDER };
+                let border_w = if selected { 2.0_f32 } else { 1.3_f32 };
+                painter.rect_stroke(nr, rounding, Stroke::new(border_w, border_col));
+            }
 
             // Icon tile
             let ico_sz = 30.0 * self.zoom;
@@ -2860,18 +3148,19 @@ impl NukeApp {
                 n.accent,
             );
 
-            // Title & subtitle (leave clean space on right for open icon & status dot)
+            // Title & subtitle (leave clean space on right for open icon, collision marker & status dot)
             let tx = ico_r.right() + 9.0 * self.zoom;
-            let right_pad = if matches!(n.kind, NodeKind::Claude(_) | NodeKind::AgySub(_, _) | NodeKind::AgyOrphan(_)) {
-                34.0 * self.zoom
+            let is_agent = matches!(n.kind, NodeKind::Claude(_) | NodeKind::AgySub(_, _) | NodeKind::AgyOrphan(_));
+            let right_pad = if is_agent {
+                if has_collision { 52.0 * self.zoom } else { 36.0 * self.zoom }
             } else {
-                20.0 * self.zoom
+                14.0 * self.zoom
             };
             let max_w = nr.right() - tx - right_pad;
             if max_w > 24.0 {
                 let title_t = ellipsize(&n.title, (max_w / (6.8 * self.zoom)).max(6.0) as usize);
                 painter.text(
-                    Pos2::new(tx, nr.top() + 11.0 * self.zoom),
+                    Pos2::new(tx, nr.top() + 10.0 * self.zoom),
                     Align2::LEFT_TOP,
                     title_t,
                     FontId::proportional((12.5 * self.zoom).max(8.0)),
@@ -2879,7 +3168,7 @@ impl NukeApp {
                 );
                 let sub_t = ellipsize(&n.sub, (max_w / (6.2 * self.zoom)).max(6.0) as usize);
                 painter.text(
-                    Pos2::new(tx, nr.top() + 28.0 * self.zoom),
+                    Pos2::new(tx, nr.top() + 27.0 * self.zoom),
                     Align2::LEFT_TOP,
                     sub_t,
                     FontId::monospace((10.5 * self.zoom).max(7.0)),
@@ -2887,15 +3176,48 @@ impl NukeApp {
                 );
             }
 
-            // Green status dot (bottom of icon area, cleanly separated from open button)
-            painter.circle_filled(
-                Pos2::new(nr.right() - 12.0 * self.zoom, nr.top() + 34.0 * self.zoom),
-                3.0 * self.zoom,
-                OK,
-            );
+            // Status dot on agent nodes only (Host and MCP nodes keep no misleading state)
+            if let Some((status, _)) = &n.meta_status {
+                let dot_pos = Pos2::new(nr.right() - 12.0 * self.zoom, nr.top() + 34.0 * self.zoom);
+                match status {
+                    AgentStatus::Working => {
+                        painter.circle_filled(dot_pos, 3.2 * self.zoom, OK);
+                    }
+                    AgentStatus::Waiting => {
+                        let halo_r = if focused {
+                            (5.8 + 3.4 * pulse_phase) * self.zoom
+                        } else {
+                            6.8 * self.zoom
+                        };
+                        let halo_a = if focused {
+                            (45.0 + 75.0 * (1.0 - pulse_phase)) as u8
+                        } else {
+                            65
+                        };
+                        painter.circle_filled(
+                            dot_pos,
+                            halo_r,
+                            Color32::from_rgba_unmultiplied(AMBER.r(), AMBER.g(), AMBER.b(), halo_a),
+                        );
+                        painter.circle_filled(dot_pos, 4.0 * self.zoom, AMBER);
+                    }
+                    AgentStatus::Idle | AgentStatus::Unknown => {
+                        painter.circle_filled(dot_pos, 3.2 * self.zoom, GRAY_DOT);
+                    }
+                }
+            }
+
+            // Red warning marker for shared-folder collisions
+            if has_collision {
+                let wr = Rect::from_min_size(
+                    Pos2::new(nr.right() - 39.0 * self.zoom, nr.top() + 7.5 * self.zoom),
+                    Vec2::splat(13.0 * self.zoom),
+                );
+                paint_warn_icon(painter, wr, WARN_RED);
+            }
 
             // Open-in-Kitty icon button (top-right corner on Claude & AGY nodes)
-            if matches!(n.kind, NodeKind::Claude(_) | NodeKind::AgySub(_, _) | NodeKind::AgyOrphan(_)) {
+            if is_agent {
                 let br = Rect::from_min_size(
                     Pos2::new(nr.right() - 22.0 * self.zoom, nr.top() + 7.0 * self.zoom),
                     Vec2::splat(14.0 * self.zoom),
@@ -2903,9 +3225,75 @@ impl NukeApp {
                 paint_open_icon(painter, br, MUTED);
             }
 
+            // Metadata row (status, git branch & dirty count, context tokens)
+            if self.zoom >= 0.52 && (n.meta_status.is_some() || n.meta_git.is_some() || n.meta_ctx.is_some()) {
+                let meta_font = FontId::monospace((9.5 * self.zoom).max(7.0));
+                let meta_y = nr.top() + 50.0 * self.zoom;
+                let mut cur_x = nr.left() + 10.0 * self.zoom;
+                let max_x = nr.right() - 10.0 * self.zoom;
+                let mut avail_right = max_x;
+
+                if let Some(ctx_str) = &n.meta_ctx {
+                    let g_ctx = painter.layout_no_wrap(ctx_str.clone(), meta_font.clone(), MUTED);
+                    let ctx_w = g_ctx.size().x;
+                    if max_x - ctx_w > cur_x + 20.0 * self.zoom {
+                        painter.galley(Pos2::new(max_x - ctx_w, meta_y), g_ctx, MUTED);
+                        avail_right = max_x - ctx_w - 8.0 * self.zoom;
+                    }
+                }
+
+                if let Some((st, st_lbl)) = &n.meta_status {
+                    let col = status_color(*st);
+                    let g_st = painter.layout_no_wrap(st_lbl.clone(), meta_font.clone(), col);
+                    if cur_x + g_st.size().x <= avail_right {
+                        let w = g_st.size().x;
+                        painter.galley(Pos2::new(cur_x, meta_y), g_st, col);
+                        cur_x += w;
+                    }
+                }
+
+                if let Some((branch, dirty, collision)) = &n.meta_git {
+                    let g_sep = painter.layout_no_wrap(" · ".to_string(), meta_font.clone(), DIM);
+                    let sep_w = g_sep.size().x;
+                    let dirty_str = if *dirty > 0 {
+                        format!(" ●{dirty}")
+                    } else {
+                        String::new()
+                    };
+                    let dirty_col = if *collision { WARN_RED } else { AMBER };
+                    let branch_col = if *collision {
+                        WARN_RED
+                    } else {
+                        Color32::from_rgb(0xc8, 0xcc, 0xd2)
+                    };
+                    let g_dirty = if dirty_str.is_empty() {
+                        None
+                    } else {
+                        Some(painter.layout_no_wrap(dirty_str, meta_font.clone(), dirty_col))
+                    };
+                    let dirty_w = g_dirty.as_ref().map_or(0.0, |g| g.size().x);
+                    let rem_for_branch = avail_right - cur_x - sep_w - dirty_w;
+                    if rem_for_branch >= 18.0 * self.zoom {
+                        painter.galley(Pos2::new(cur_x, meta_y), g_sep, DIM);
+                        cur_x += sep_w;
+                        let max_ch = (rem_for_branch / (5.8 * self.zoom)).max(3.0) as usize;
+                        let br_txt = ellipsize(branch, max_ch);
+                        let g_br = painter.layout_no_wrap(br_txt, meta_font, branch_col);
+                        let br_w = g_br.size().x;
+                        if cur_x + br_w <= avail_right - dirty_w {
+                            painter.galley(Pos2::new(cur_x, meta_y), g_br, branch_col);
+                            cur_x += br_w;
+                            if let Some(gd) = g_dirty {
+                                painter.galley(Pos2::new(cur_x, meta_y), gd, dirty_col);
+                            }
+                        }
+                    }
+                }
+            }
+
             // Footer task line + clean non-overlapping CPU sparkline on the right
             if (!n.foot.is_empty() || n.cpu_hist.len() >= 2) && n.size.y >= 72.0 {
-                let fy = nr.bottom() - 23.0 * self.zoom;
+                let fy = nr.bottom() - 24.0 * self.zoom;
                 painter.line_segment(
                     [Pos2::new(nr.left(), fy), Pos2::new(nr.right(), fy)],
                     Stroke::new(1.0_f32, Color32::from_rgb(0x37, 0x39, 0x3e)),
@@ -2916,18 +3304,23 @@ impl NukeApp {
                     let avail = nr.width() - 22.0 * self.zoom - spark_w - if has_spark { 8.0 * self.zoom } else { 0.0 };
                     let max_ch = (avail / (6.0 * self.zoom)).max(6.0) as usize;
                     let foot_t = ellipsize(&n.foot, max_ch);
+                    let foot_col = if n.foot_is_running {
+                        Color32::from_rgb(0x88, 0xd4, 0xab)
+                    } else {
+                        Color32::from_rgb(0xb5, 0xba, 0xc0)
+                    };
                     painter.text(
-                        Pos2::new(nr.left() + 10.0 * self.zoom, fy + 5.0 * self.zoom),
+                        Pos2::new(nr.left() + 10.0 * self.zoom, fy + 5.5 * self.zoom),
                         Align2::LEFT_TOP,
                         foot_t,
                         FontId::monospace((10.0 * self.zoom).max(7.0)),
-                        Color32::from_rgb(0xb5, 0xba, 0xc0),
+                        foot_col,
                     );
                 }
                 if has_spark {
                     let sh = 12.0 * self.zoom;
                     let sr = Rect::from_min_size(
-                        Pos2::new(nr.right() - spark_w - 10.0 * self.zoom, fy + 5.0 * self.zoom),
+                        Pos2::new(nr.right() - spark_w - 10.0 * self.zoom, fy + 5.5 * self.zoom),
                         Vec2::new(spark_w, sh),
                     );
                     let max_v = n.cpu_hist.iter().copied().fold(5.0_f32, f32::max);
@@ -2950,12 +3343,12 @@ impl NukeApp {
             if n.has_in {
                 let pc = Pos2::new(nr.left(), nr.center().y);
                 painter.circle_filled(pc, pr, BG_BAR);
-                painter.circle_stroke(pc, pr, Stroke::new(1.5, if n.accent == AGY { AGY } else { BORDER_STRONG }));
+                painter.circle_stroke(pc, pr, Stroke::new(1.5_f32, if n.accent == AGY { AGY } else { BORDER_STRONG }));
             }
             if n.has_out {
                 let pc = Pos2::new(nr.right(), nr.center().y);
                 painter.circle_filled(pc, pr, BG_BAR);
-                painter.circle_stroke(pc, pr, Stroke::new(1.5, if n.accent == CLAUDE { CLAUDE } else { BORDER_STRONG }));
+                painter.circle_stroke(pc, pr, Stroke::new(1.5_f32, if n.accent == CLAUDE { CLAUDE } else { BORDER_STRONG }));
             }
         }
     }
@@ -3431,7 +3824,11 @@ impl eframe::App for NukeApp {
         if self.refresh_secs > 0 && self.last_refresh.elapsed() >= Duration::from_secs(self.refresh_secs) {
             self.refresh();
         }
-        let has_pulse = self.graph_edges.iter().any(|e| e.animated);
+        let has_pulse = self.graph_edges.iter().any(|e| e.animated)
+            || self
+                .graph_nodes
+                .iter()
+                .any(|n| matches!(n.meta_status, Some((AgentStatus::Waiting, _))));
         if let Some(delay) = next_repaint_delay(focused, has_pulse, self.refresh_secs, self.last_refresh.elapsed()) {
             ctx.request_repaint_after(delay);
         }
@@ -3514,6 +3911,8 @@ fn apply_handle_drag(item: &mut BoardItem, handle: HandleKind, wp: Pos2) {
 }
 
 fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
+    let st_label = fmt_status_label(a.status, a.status_duration_secs);
+    kv_row_colored(ui, "Status", &st_label, status_color(a.status));
     kv_row(ui, "PID", &a.pid.to_string());
     kv_row(ui, "PPID", &a.ppid.to_string());
     kv_row(
@@ -3524,9 +3923,43 @@ fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
             .unwrap_or_else(|| "Standalone".to_string()),
     );
     kv_row(ui, "Role", &a.role);
-    kv_row(ui, "CPU/RAM", &format!("{:.1}% / {:.1} MB", a.cpu_pct, a.mem_mb));
+    kv_row(ui, "Total", &format!("{:.1}% / {:.1} MB", a.total_cpu_pct, a.total_mem_mb));
+    kv_row(ui, "Own", &format!("{:.1}% / {:.1} MB", a.cpu_pct, a.mem_mb));
     kv_row(ui, "Uptime", &a.uptime);
     kv_row(ui, "CWD", &a.cwd);
+    if let Some(g) = &a.git {
+        let gstr = if g.dirty_count > 0 {
+            format!("{} ●{}", g.branch, g.dirty_count)
+        } else {
+            format!("{} (clean)", g.branch)
+        };
+        kv_row_colored(
+            ui,
+            "Git",
+            &gstr,
+            if !a.collisions.is_empty() {
+                WARN_RED
+            } else if g.dirty_count > 0 {
+                AMBER
+            } else {
+                TEXT
+            },
+        );
+        kv_row(ui, "Worktree", &g.toplevel);
+    }
+    if !a.collisions.is_empty() {
+        ui.add_space(6.0);
+        section_box_accent(
+            ui,
+            "Shared Folder Collision",
+            &a.collisions.join("\n"),
+            WARN_RED,
+        );
+    }
+    if let Some(cmd) = &a.running_cmd {
+        ui.add_space(6.0);
+        section_box_accent(ui, "Running", cmd, OK);
+    }
     ui.add_space(8.0);
     let lbl = if a.last_ago.is_empty() {
         "Activity".to_string()
@@ -3539,22 +3972,180 @@ fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
 }
 
 fn kv_row(ui: &mut Ui, k: &str, v: &str) {
+    kv_row_colored(ui, k, v, TEXT);
+}
+
+fn kv_row_colored(ui: &mut Ui, k: &str, v: &str, color: Color32) {
     ui.horizontal(|ui| {
         ui.add_sized([68.0, 16.0], egui::Label::new(egui::RichText::new(k).monospace().size(11.0).color(DIM)));
-        ui.label(egui::RichText::new(v).monospace().size(11.0).color(TEXT));
+        ui.label(egui::RichText::new(v).monospace().size(11.0).color(color));
     });
 }
 
 fn section_box(ui: &mut Ui, title: &str, body: &str) {
-    ui.label(egui::RichText::new(title.to_uppercase()).size(10.0).color(DIM));
+    section_box_accent(ui, title, body, BORDER);
+}
+
+fn section_box_accent(ui: &mut Ui, title: &str, body: &str, border_color: Color32) {
+    ui.label(egui::RichText::new(title.to_uppercase()).size(10.0).color(if border_color == BORDER { DIM } else { border_color }));
     egui::Frame::none()
         .fill(BG_INPUT)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, border_color))
         .rounding(Rounding::same(5.0))
         .inner_margin(egui::Margin::same(8.0))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(if body.is_empty() { "—" } else { body }).monospace().size(11.0).color(TEXT));
         });
+}
+
+fn paint_warn_icon(painter: &Painter, r: Rect, color: Color32) {
+    let top = Pos2::new(r.center().x, r.top() + r.height() * 0.08);
+    let bl = Pos2::new(r.left() + r.width() * 0.06, r.bottom() - r.height() * 0.08);
+    let br = Pos2::new(r.right() - r.width() * 0.06, r.bottom() - r.height() * 0.08);
+    painter.add(Shape::convex_polygon(vec![top, br, bl], color, Stroke::NONE));
+    painter.text(
+        Pos2::new(r.center().x, r.center().y + r.height() * 0.10),
+        Align2::CENTER_CENTER,
+        "!",
+        FontId::monospace((r.height() * 0.72).max(7.0)),
+        Color32::WHITE,
+    );
+}
+
+fn status_color(status: AgentStatus) -> Color32 {
+    match status {
+        AgentStatus::Working => OK,
+        AgentStatus::Waiting => AMBER,
+        AgentStatus::Idle | AgentStatus::Unknown => GRAY_DOT,
+    }
+}
+
+fn fmt_short_duration(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s < 86400 {
+        format!("{}h", s / 3600)
+    } else {
+        format!("{}d", s / 86400)
+    }
+}
+
+fn fmt_status_label(status: AgentStatus, duration_secs: Option<f64>) -> String {
+    match status {
+        AgentStatus::Working => "working".to_string(),
+        AgentStatus::Waiting => match duration_secs {
+            Some(d) => format!("waiting {}", fmt_short_duration(d)),
+            None => "waiting".to_string(),
+        },
+        AgentStatus::Idle => match duration_secs {
+            Some(d) => format!("idle {}", fmt_short_duration(d)),
+            None => "idle".to_string(),
+        },
+        AgentStatus::Unknown => "unknown".to_string(),
+    }
+}
+
+fn fmt_ctx_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        format!("{tokens} ctx")
+    } else if tokens < 1_000_000 {
+        format!("{}k ctx", (tokens + 500) / 1000)
+    } else {
+        format!("{:.1}M ctx", tokens as f64 / 1_000_000.0)
+    }
+}
+
+fn fmt_tokens_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn waiting_claudes_sorted(claudes: &[ClaudeInfo]) -> Vec<(i32, String)> {
+    let mut items: Vec<(i32, String, Option<f64>)> = claudes
+        .iter()
+        .filter(|c| c.session.status == AgentStatus::Waiting)
+        .map(|c| (c.pid, c.cwd.clone(), c.session.status_updated_at_ms))
+        .collect();
+    items.sort_by(|a, b| match (a.2, b.2) {
+        (Some(ta), Some(tb)) => ta
+            .partial_cmp(&tb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.0.cmp(&b.0),
+    });
+    items.into_iter().map(|(pid, cwd, _)| (pid, cwd)).collect()
+}
+
+fn pick_next_waiting_pid(
+    ordered_pids: &[i32],
+    selected_node_id: Option<&str>,
+    last_cycled_pid: Option<i32>,
+) -> Option<i32> {
+    if ordered_pids.is_empty() {
+        return None;
+    }
+    if let (Some(sel), Some(last_pid)) = (selected_node_id, last_cycled_pid) {
+        if sel == format!("claude-{last_pid}") {
+            if let Some(idx) = ordered_pids.iter().position(|&p| p == last_pid) {
+                return Some(ordered_pids[(idx + 1) % ordered_pids.len()]);
+            }
+        }
+    }
+    Some(ordered_pids[0])
+}
+
+fn detect_newly_waiting_pids(
+    claudes: &[ClaudeInfo],
+    prev_waiting: &HashSet<i32>,
+    has_initial_scan: bool,
+) -> (Vec<usize>, HashSet<i32>) {
+    let mut next_waiting = HashSet::new();
+    let mut notify_indices = Vec::new();
+    for (idx, c) in claudes.iter().enumerate() {
+        if c.session.status == AgentStatus::Waiting {
+            next_waiting.insert(c.pid);
+            if has_initial_scan && !prev_waiting.contains(&c.pid) {
+                notify_indices.push(idx);
+            }
+        }
+    }
+    (notify_indices, next_waiting)
+}
+
+fn send_waiting_notification(display_name: &str, waiting_for: &str, cwd: &str) {
+    let title = format!("{display_name} needs you");
+    let body = if waiting_for.trim().is_empty() {
+        if cwd.is_empty() {
+            "Waiting for input".to_string()
+        } else {
+            cwd.to_string()
+        }
+    } else {
+        waiting_for.to_string()
+    };
+    if let Ok(mut child) = Command::new("notify-send")
+        .args(["-a", "NUKE", &title, &body])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 fn paint_open_icon(painter: &Painter, r: Rect, color: Color32) {
@@ -4020,5 +4611,226 @@ mod tests {
         // Once active, keeps applying even if pointer returns to press point
         assert!(should_apply_handle_drag(true, start, start));
         assert!(should_apply_handle_drag(true, start, Pos2::new(100.5, 100.0)));
+    }
+
+    fn mk_claude(pid: i32, status: AgentStatus, updated_ms: Option<f64>) -> ClaudeInfo {
+        let mut c = ClaudeInfo {
+            pid,
+            cwd: format!("/tmp/c{pid}"),
+            ..Default::default()
+        };
+        c.session.status = status;
+        c.session.status_updated_at_ms = updated_ms;
+        c
+    }
+
+    #[test]
+    fn waiting_claudes_sorts_longest_waiting_first_and_cycles() {
+        let claudes = vec![
+            mk_claude(10, AgentStatus::Working, Some(1000.0)),
+            mk_claude(20, AgentStatus::Waiting, Some(5000.0)),
+            mk_claude(30, AgentStatus::Waiting, Some(2000.0)),
+            mk_claude(40, AgentStatus::Waiting, None),
+        ];
+        let ordered = waiting_claudes_sorted(&claudes);
+        let pids: Vec<i32> = ordered.iter().map(|x| x.0).collect();
+        // 30 (2000ms) waited longest, then 20 (5000ms), then 40 (no timestamp)
+        assert_eq!(pids, vec![30, 20, 40]);
+
+        // First click selects longest-waiting (30)
+        assert_eq!(pick_next_waiting_pid(&pids, None, None), Some(30));
+        // Repeated clicks while still on cycled node advance through list
+        assert_eq!(pick_next_waiting_pid(&pids, Some("claude-30"), Some(30)), Some(20));
+        assert_eq!(pick_next_waiting_pid(&pids, Some("claude-20"), Some(20)), Some(40));
+        assert_eq!(pick_next_waiting_pid(&pids, Some("claude-40"), Some(40)), Some(30));
+        // Clicking away resets to longest-waiting (30)
+        assert_eq!(pick_next_waiting_pid(&pids, Some("claude-10"), Some(20)), Some(30));
+    }
+
+    #[test]
+    fn detect_newly_waiting_skips_initial_scan_and_fires_once_on_transition() {
+        let initial = vec![
+            mk_claude(1, AgentStatus::Waiting, Some(100.0)),
+            mk_claude(2, AgentStatus::Working, Some(200.0)),
+        ];
+        let (to_notify, waiting_set) = detect_newly_waiting_pids(&initial, &HashSet::new(), false);
+        assert!(to_notify.is_empty());
+        assert_eq!(waiting_set, HashSet::from([1]));
+
+        // Second scan: 1 stays waiting (no repeat), 2 enters waiting (notify!)
+        let second = vec![
+            mk_claude(1, AgentStatus::Waiting, Some(100.0)),
+            mk_claude(2, AgentStatus::Waiting, Some(300.0)),
+        ];
+        let (to_notify2, waiting_set2) = detect_newly_waiting_pids(&second, &waiting_set, true);
+        assert_eq!(to_notify2, vec![1]);
+        assert_eq!(waiting_set2, HashSet::from([1, 2]));
+
+        // Third scan: both still waiting -> no notification
+        let (to_notify3, _) = detect_newly_waiting_pids(&second, &waiting_set2, true);
+        assert!(to_notify3.is_empty());
+    }
+
+    #[test]
+    fn status_and_token_formatters_match_expected_labels() {
+        assert_eq!(fmt_short_duration(45.0), "45s");
+        assert_eq!(fmt_short_duration(125.0), "2m");
+        assert_eq!(fmt_short_duration(7200.0), "2h");
+        assert_eq!(fmt_status_label(AgentStatus::Waiting, Some(125.0)), "waiting 2m");
+        assert_eq!(fmt_status_label(AgentStatus::Idle, Some(840.0)), "idle 14m");
+        assert_eq!(fmt_status_label(AgentStatus::Working, Some(30.0)), "working");
+        assert_eq!(fmt_status_label(AgentStatus::Unknown, None), "unknown");
+        assert_eq!(fmt_ctx_tokens(142_350), "142k ctx");
+        assert_eq!(fmt_ctx_tokens(850), "850 ctx");
+        assert_eq!(fmt_ctx_tokens(1_250_000), "1.2M ctx");
+        assert_eq!(fmt_ctx_tokens(1_260_000), "1.3M ctx");
+        assert_eq!(fmt_tokens_commas(142_350), "142,350");
+    }
+
+    #[test]
+    fn initial_fit_waits_for_first_scan_accounts_for_inspector_and_runs_once() {
+        let (req_tx, _req_rx) = mpsc::channel::<()>();
+        let (res_tx, res_rx) = mpsc::channel::<SystemState>();
+        let mut app = NukeApp {
+            state: SystemState {
+                hostname: "scanning…".to_string(),
+                ..Default::default()
+            },
+            scan_tx: req_tx,
+            scan_rx: res_rx,
+            scan_in_flight: true,
+            last_refresh: Instant::now(),
+            refresh_secs: 0,
+            tab: Tab::Canvas,
+            tool: Tool::Select,
+            color_hex: PALETTE[0].to_string(),
+            stroke_width: 2.0,
+            show_inspector: true,
+            pan: Vec2::new(80.0, 80.0),
+            zoom: 1.0,
+            initialized_fit: false,
+            node_positions: HashMap::new(),
+            graph_nodes: Vec::new(),
+            graph_edges: Vec::new(),
+            boards: vec!["Main".to_string()],
+            active_board: "Main".to_string(),
+            renaming_board: None,
+            items: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            textures: HashMap::new(),
+            snap_to_grid: false,
+            item_clipboard: Vec::new(),
+            clipboard_marker: None,
+            clipboard_seq: 0,
+            paste_detector: PasteDetector::default(),
+            inspector_undo: InspectorUndoTracker::default(),
+            align_guides: Vec::new(),
+            launcher: ClaudeLauncher {
+                open: false,
+                cwd: String::new(),
+                name: String::new(),
+                prompt: String::new(),
+                remote_control: true,
+                background: true,
+                status: String::new(),
+            },
+            history_open: false,
+            history_search: String::new(),
+            history_rc: true,
+            history_items: Vec::new(),
+            selection: None,
+            selected_items: HashSet::new(),
+            drag: None,
+            inline_edit: None,
+            last_pointer_world: None,
+            clipboard_note_toast: None,
+            confirm_kill: None,
+            confirm_del_board: None,
+            anim_start: Instant::now(),
+            notify_enabled: false,
+            has_completed_initial_scan: false,
+            prev_waiting_pids: HashSet::new(),
+            last_need_you_pid: None,
+            last_shared_node_id: None,
+            pending_center_node: None,
+            search: String::new(),
+            role_filter: 0,
+            sort_col: SortCol::Cpu,
+            sort_desc: true,
+        };
+        app.rebuild_graph();
+        app.auto_layout(true);
+
+        let ctx = egui::Context::default();
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let run_frame = |app: &mut NukeApp| -> Rect {
+            let mut canvas_rect = Rect::NOTHING;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_input, |ctx| {
+                app.poll_scan();
+                app.draw_topbar(ctx);
+                app.draw_board_tabs(ctx);
+                app.draw_inspector(ctx);
+                canvas_rect = ctx.available_rect();
+                app.draw_canvas(ctx);
+            });
+            canvas_rect
+        };
+
+        // Frame 1: before first real scan arrives, do not lock in initial fit
+        let rect1 = run_frame(&mut app);
+        assert!(!app.has_completed_initial_scan);
+        assert!(!app.initialized_fit);
+        assert_eq!(app.pan, Vec2::new(80.0, 80.0));
+        assert_eq!(app.zoom, 1.0);
+        assert!(rect1.width() <= 1280.0 - 240.0);
+
+        // First real scan arrives with Claude + child node extending to column 3 (x = 770 + 236 = 1006)
+        let mut c = mk_claude(101, AgentStatus::Working, None);
+        c.other_children.push(crate::proc_scan::ChildProc {
+            pid: 102,
+            comm: "mcp".into(),
+            label: "mcp".into(),
+        });
+        res_tx
+            .send(SystemState {
+                hostname: "test-host".to_string(),
+                claudes: vec![c],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Frame 2: fits once into the actual canvas rect (excluding inspector)
+        let rect2 = run_frame(&mut app);
+        assert!(app.has_completed_initial_scan);
+        assert!(app.initialized_fit);
+        assert!(rect2.width() <= 1280.0 - 240.0);
+
+        for n in &app.graph_nodes {
+            let p = app.node_positions[&n.id];
+            let smin = app.world_to_screen(rect2, p);
+            let smax = app.world_to_screen(rect2, p + n.size);
+            assert!(smin.x >= rect2.left(), "node {} clipped left: {} < {}", n.id, smin.x, rect2.left());
+            assert!(smax.x <= rect2.right(), "node {} clipped right into inspector: {} > {}", n.id, smax.x, rect2.right());
+        }
+
+        // User pans/zooms and another scan arrives: pan/zoom must not be disturbed
+        app.pan = Vec2::new(123.0, -45.0);
+        app.zoom = 0.77;
+        res_tx
+            .send(SystemState {
+                hostname: "test-host".to_string(),
+                claudes: vec![mk_claude(101, AgentStatus::Waiting, None), mk_claude(202, AgentStatus::Working, None)],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let _ = run_frame(&mut app);
+        assert_eq!(app.pan, Vec2::new(123.0, -45.0));
+        assert_eq!(app.zoom, 0.77);
     }
 }
