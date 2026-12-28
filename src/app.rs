@@ -1,5 +1,5 @@
 use crate::board::{self, BoardItem};
-use crate::proc_scan::{ProcScanner, SystemState};
+use crate::proc_scan::{list_saved_claude_sessions, ProcScanner, SavedClaudeSession, SystemState};
 use egui::{
     Align2, Color32, ColorImage, CursorIcon, FontId, Key, Painter, Pos2, Rect,
     Rounding, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
@@ -180,6 +180,12 @@ pub struct NukeApp {
     // Headless Claude launcher (/rc enabled by default)
     launcher: ClaudeLauncher,
 
+    // Saved Claude conversation history modal
+    history_open: bool,
+    history_search: String,
+    history_rc: bool,
+    history_items: Vec<SavedClaudeSession>,
+
     // Interaction
     selection: Option<Selection>,
     selected_items: HashSet<String>,
@@ -265,6 +271,10 @@ impl NukeApp {
                 background: true,
                 status: String::new(),
             },
+            history_open: false,
+            history_search: String::new(),
+            history_rc: true,
+            history_items: Vec::new(),
             selection: None,
             selected_items: HashSet::new(),
             drag: None,
@@ -1138,6 +1148,109 @@ impl NukeApp {
         }
     }
 
+    fn resume_claude_session(&mut self, cwd: &str, session_id: &str) {
+        let dir = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
+            cwd
+        } else {
+            "/home/devils/NUKE"
+        };
+        let claude_bin = find_claude_bin();
+        let mut cmd = Command::new("kitty");
+        cmd.args(["--directory", dir, "-e", claude_bin.to_string_lossy().as_ref()]);
+        if self.history_rc {
+            cmd.arg("--remote-control");
+        }
+        cmd.args(["--resume", session_id])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || { let _ = child.wait(); });
+                self.toast(format!("Resuming {}", &session_id[..session_id.len().min(8)]));
+                self.history_open = false;
+            }
+            Err(e) => self.toast(format!("Kitty error: {e}")),
+        }
+    }
+
+    fn draw_claude_history(&mut self, ctx: &egui::Context) {
+        if !self.history_open {
+            return;
+        }
+        let mut open = self.history_open;
+        let mut to_resume: Option<(String, String)> = None;
+        let mut do_refresh = false;
+
+        egui::Window::new("Claude Conversations")
+            .open(&mut open)
+            .resizable(true)
+            .default_size([560.0, 440.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.history_search).hint_text("Search title, project, prompt, ID…").desired_width(300.0));
+                    ui.checkbox(&mut self.history_rc, "/rc");
+                    if ui.button("Refresh").clicked() {
+                        do_refresh = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let q = self.history_search.trim().to_lowercase();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for s in &self.history_items {
+                        if !q.is_empty()
+                            && !s.title.to_lowercase().contains(&q)
+                            && !s.project.to_lowercase().contains(&q)
+                            && !s.last_prompt.to_lowercase().contains(&q)
+                            && !s.session_id.to_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        egui::Frame::none()
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .rounding(Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(egui::RichText::new(&s.title).strong().size(12.5).color(TEXT));
+                                            ui.label(egui::RichText::new(&s.project).monospace().size(10.5).color(CLAUDE));
+                                            ui.label(egui::RichText::new(&s.ago).monospace().size(10.0).color(DIM));
+                                        });
+                                        if !s.last_prompt.is_empty() {
+                                            ui.label(egui::RichText::new(&s.last_prompt).size(11.0).color(MUTED));
+                                        }
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui
+                                            .add(egui::Button::new(egui::RichText::new("Open").color(Color32::WHITE).size(11.0)).fill(CLAUDE))
+                                            .on_hover_text("Resume in Kitty")
+                                            .clicked()
+                                        {
+                                            to_resume = Some((s.cwd.clone(), s.session_id.clone()));
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+            });
+
+        self.history_open = open;
+        if do_refresh {
+            self.history_items = list_saved_claude_sessions(50);
+        }
+        if let Some((cwd, sid)) = to_resume {
+            self.resume_claude_session(&cwd, &sid);
+        }
+    }
+
     fn draw_claude_launcher(&mut self, ctx: &egui::Context) {
         if !self.launcher.open {
             return;
@@ -1296,6 +1409,21 @@ impl NukeApp {
                         if ui.add(claude_btn).on_hover_text("Launch headless Claude (/rc enabled by default)").clicked() {
                             self.launcher.open = !self.launcher.open;
                             self.launcher.status.clear();
+                        }
+
+                        let hist_btn = egui::Button::new(
+                            egui::RichText::new("History")
+                                .size(11.5)
+                                .color(if self.history_open { TEXT } else { MUTED }),
+                        )
+                        .fill(if self.history_open { BG_NODE } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .rounding(Rounding::same(5.0));
+                        if ui.add(hist_btn).on_hover_text("Resume old Claude conversations in Kitty").clicked() {
+                            self.history_open = !self.history_open;
+                            if self.history_open {
+                                self.history_items = list_saved_claude_sessions(50);
+                            }
                         }
 
                         egui::ComboBox::from_id_salt("refresh_sel")
@@ -2964,6 +3092,7 @@ impl eframe::App for NukeApp {
             Tab::Table => self.draw_table(ctx),
         }
         self.draw_claude_launcher(ctx);
+        self.draw_claude_history(ctx);
     }
 }
 

@@ -692,6 +692,127 @@ fn read_tail_lines(path: &Path, max_bytes: u64) -> Option<(Vec<String>, f64)> {
     Some((lines, mtime))
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SavedClaudeSession {
+    pub session_id: String,
+    pub cwd: String,
+    pub project: String,
+    pub title: String,
+    pub last_prompt: String,
+    pub ago: String,
+}
+
+pub fn list_saved_claude_sessions(limit: usize) -> Vec<SavedClaudeSession> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let projects = home.join(".claude/projects");
+    let Ok(proj_entries) = fs::read_dir(&projects) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(f64, PathBuf)> = Vec::new();
+    for pe in proj_entries.flatten() {
+        let pdir = pe.path();
+        if !pdir.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&pdir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                    if let Ok(meta) = e.metadata() {
+                        if meta.len() < 128 {
+                            continue;
+                        }
+                        let mt = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(0.0);
+                        files.push((mt, p));
+                    }
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    files.truncate(limit);
+
+    let mut out = Vec::new();
+    for (mt, path) in files {
+        let sid = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        if sid.is_empty() {
+            continue;
+        }
+        // Read head (for cwd) and tail (for aiTitle + lastPrompt)
+        let mut cwd = String::new();
+        if let Ok(mut f) = File::open(&path) {
+            let mut buf = vec![0u8; 8192];
+            let n = f.read(&mut buf).unwrap_or(0);
+            for line in String::from_utf8_lossy(&buf[..n]).lines() {
+                if let Ok(obj) = serde_json::from_str::<Value>(line) {
+                    if let Some(c) = obj.get("cwd").and_then(|v| v.as_str()) {
+                        if !c.is_empty() {
+                            cwd = c.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut title = String::new();
+        let mut last_prompt = String::new();
+        if let Some((lines, _)) = read_tail_lines(&path, 262_144) {
+            for line in &lines {
+                let Ok(obj) = serde_json::from_str::<Value>(line) else { continue };
+                match obj.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "ai-title" => {
+                        if let Some(t) = obj.get("aiTitle").and_then(|v| v.as_str()) {
+                            title = t.to_string();
+                        }
+                    }
+                    "last-prompt" => {
+                        if let Some(p) = obj.get("lastPrompt").and_then(|v| v.as_str()) {
+                            last_prompt = p.to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let project = if !cwd.is_empty() {
+            basename(&cwd)
+        } else {
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let display_title = if !title.is_empty() {
+            title
+        } else if !last_prompt.is_empty() {
+            truncate_chars(&last_prompt, 48)
+        } else {
+            sid.chars().take(8).collect()
+        };
+        out.push(SavedClaudeSession {
+            session_id: sid,
+            cwd,
+            project,
+            title: display_title,
+            last_prompt: truncate_chars(&last_prompt, 120),
+            ago: fmt_ago(mt),
+        });
+    }
+    out
+}
+
 struct ClaudeSessionMeta {
     session_id: String,
     cwd: String,
