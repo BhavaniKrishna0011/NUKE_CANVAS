@@ -1,5 +1,6 @@
 //! The centre column for one session: messages, live status, waiting banner, message box.
 
+use super::PasteTrigger;
 use super::icons::{self, Icon};
 use super::room_view::Direct;
 use super::{board_io, short_name, NukeApp};
@@ -329,7 +330,7 @@ impl NukeApp {
                     }
                     user_bubble(ui, &body, *images);
                 }
-                Turn::Assistant { text, tools, board, .. } => {
+                Turn::Assistant { text, tools, board, files, .. } => {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 10.0;
                         ui.horizontal(|ui| {
@@ -342,6 +343,9 @@ impl NukeApp {
                         }
                         for t in text {
                             markdown(ui, t, BODY_COLOR);
+                        }
+                        for file in files {
+                            self.file_card(ui, &c.cwd, file);
                         }
                         for action in board {
                             if self.board_card(ui, action.is_image, action.item_id.as_deref()) {
@@ -590,15 +594,29 @@ impl NukeApp {
         let mut draft = self.drafts.remove(&c.pid).unwrap_or_default();
         let attached = self.attached.entry(c.pid).or_default().clone();
         for item_id in &attached {
-            let name = self.items.iter().find(|i| i.id() == item_id).and_then(|i| match i {
-                BoardItem::Image { filename, .. } => Some(filename.clone()),
-                _ => None,
+            let Some(item) = self.items.iter().find(|i| i.id() == item_id).cloned() else { continue };
+            let BoardItem::Image { filename, .. } = &item else { continue };
+            let chip = egui::RichText::new([filename.as_str(), "  ×"].concat()).size(12.0);
+            let thumb = self.ensure_image_texture(ui.ctx(), &item);
+            ui.horizontal(|ui| {
+                if let Some(tex) = thumb {
+                    let size = tex.size_vec2() * (48.0 / tex.size_vec2().max_elem()).min(1.0);
+                    ui.add(egui::Image::new((tex.id(), size)).rounding(Rounding::same(8.0)));
+                }
+                if ui.button(chip).on_hover_text("Remove attachment").clicked() {
+                    self.attached.entry(c.pid).or_default().retain(|i| i != item_id);
+                }
             });
-            let Some(name) = name else { continue };
-            let chip = egui::Button::new(egui::RichText::new([name.as_str(), "  ✕"].concat()).size(12.0));
-            if ui.add(chip).on_hover_text("Remove attachment").clicked() {
-                self.attached.entry(c.pid).or_default().retain(|i| i != item_id);
+        }
+        // winit keeps Ctrl+V to itself when the clipboard holds no text, so an image
+        // paste shows up only as the V key being released.
+        if ui.memory(|m| m.has_focus(id)) {
+            let events = ui.input(|i| i.events.clone());
+            if self.composer_paste.process_events(&events, true) == PasteTrigger::SwallowedSystem {
+                self.attach_clipboard_image(c.pid);
             }
+        } else {
+            self.composer_paste.reset();
         }
         // Enter sends; Shift+Enter is left to the text field for a new line.
         let focused = ui.memory(|m| m.has_focus(id));
@@ -652,6 +670,14 @@ impl NukeApp {
         self.drafts.entry(c.pid).or_insert(draft);
     }
 
+    fn attach_clipboard_image(&mut self, pid: i32) {
+        if let Some(id) = self.paste_image_from_clipboard(self.last_canvas_rect) {
+            self.attached.entry(pid).or_default().push(id);
+            // Pasting into a message should not open the board's inspector.
+            self.selection = None;
+        }
+    }
+
     /// `+`: attach an image that is on the board, or the one on the clipboard.
     fn attach_menu(&mut self, ui: &mut Ui, pid: i32) {
         let images: Vec<(String, String)> = self
@@ -665,12 +691,7 @@ impl NukeApp {
         let resp = ui.menu_button(egui::RichText::new("+").size(18.0).color(TEXT_2), |ui| {
             ui.set_min_width(220.0);
             if ui.button("Paste image from clipboard").clicked() {
-                let before = self.items.len();
-                self.paste_from_clipboard(self.last_canvas_rect, None);
-                if let Some(BoardItem::Image { id, .. }) = self.items.get(before) {
-                    let id = id.clone();
-                    self.attached.entry(pid).or_default().push(id);
-                }
+                self.attach_clipboard_image(pid);
                 ui.close_menu();
             }
             ui.separator();

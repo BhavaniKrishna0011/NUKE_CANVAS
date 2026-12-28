@@ -2,6 +2,7 @@ mod board_io;
 mod board_pane;
 mod cards_view;
 mod chat_view;
+mod files;
 mod room_view;
 mod icons;
 mod launch;
@@ -374,6 +375,8 @@ pub struct NukeApp {
     cards_fitted: bool,
     /// The first read of the cards has arrived.
     cards_loaded: bool,
+    previews: files::Previews,
+    composer_paste: PasteDetector,
     /// Where the person dragged things (see `layout`).
     layout: layout::Layout,
     /// What the last live launch has to say.
@@ -520,6 +523,8 @@ impl NukeApp {
             card_rects: HashMap::new(),
             cards_fitted: false,
             cards_loaded: false,
+            previews: Default::default(),
+            composer_paste: Default::default(),
             layout: layout::Layout::open(crate::board::hub_dir().join("layout.json")),
             cards_tx,
             cards_rx,
@@ -1117,76 +1122,56 @@ impl NukeApp {
         )
     }
 
+    fn paste_origin(&self, canvas_rect: Rect) -> Pos2 {
+        // The board may never have been drawn, which leaves no usable rectangle.
+        let middle = if canvas_rect.is_finite() && canvas_rect.is_positive() {
+            self.screen_to_world(canvas_rect, canvas_rect.center())
+        } else {
+            Pos2::new(200.0, 200.0)
+        };
+        self.last_pointer_world.unwrap_or(middle)
+    }
+
+    /// Puts the clipboard's image on the board and returns its id; `None` if there is no image.
+    fn paste_image_from_clipboard(&mut self, canvas_rect: Rect) -> Option<String> {
+        let native = arboard::Clipboard::new().ok().and_then(|mut cb| {
+            let img = cb.get_image().ok()?;
+            Some((img.width, img.height, img.bytes.into_owned()))
+        });
+        let (width, height, bytes) = native.or_else(|| {
+            let out = Command::new("wl-paste").args(["--type", "image/png"]).output().ok()?;
+            let rgba = image::load_from_memory(out.status.success().then_some(&out.stdout)?).ok()?.to_rgba8();
+            Some((rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
+        })?;
+        let (fname, url) = board::save_rgba_image(width, height, &bytes).ok()?;
+        let ratio = (360.0 / width as f32).min(1.0);
+        let w = (width as f32 * ratio).max(80.0);
+        let h = (height as f32 * ratio).max(60.0);
+        let origin = self.paste_origin(canvas_rect);
+        self.push_undo();
+        let id = board::new_id("img");
+        self.items.push(BoardItem::Image {
+            id: id.clone(),
+            url,
+            filename: fname.clone(),
+            x: (origin.x - w * 0.5).round(),
+            y: (origin.y - h * 0.5).round(),
+            w: w.round(),
+            h: h.round(),
+            author: Some("you".into()),
+            used_by: Vec::new(),
+        });
+        self.selection = Some(Selection::Item(id.clone()));
+        self.save_board();
+        self.toast(format!("Saved {fname}"));
+        Some(id)
+    }
+
     fn paste_from_clipboard(&mut self, canvas_rect: Rect, fallback_text: Option<&str>) {
-        let origin = self
-            .last_pointer_world
-            .unwrap_or_else(|| self.screen_to_world(canvas_rect, canvas_rect.center()));
-
-        // 1. Try native arboard clipboard image
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            if let Ok(img) = cb.get_image() {
-                if let Ok((fname, url)) = board::save_rgba_image(img.width, img.height, &img.bytes) {
-                    let max_w = 360.0_f32;
-                    let ratio = if img.width as f32 > max_w {
-                        max_w / img.width as f32
-                    } else {
-                        1.0
-                    };
-                    let w = (img.width as f32 * ratio).max(80.0);
-                    let h = (img.height as f32 * ratio).max(60.0);
-                    self.push_undo();
-                    let id = board::new_id("img");
-                    self.items.push(BoardItem::Image {
-                        id: id.clone(),
-                        url,
-                        filename: fname.clone(),
-                        x: (origin.x - w * 0.5).round(),
-                        y: (origin.y - h * 0.5).round(),
-                        w: w.round(),
-                        h: h.round(),
-                        author: Some("you".into()),
-                        used_by: Vec::new(),
-                    });
-                    self.selection = Some(Selection::Item(id));
-                    self.save_board();
-                    self.toast(format!("Saved {fname}"));
-                    return;
-                }
-            }
+        if self.paste_image_from_clipboard(canvas_rect).is_some() {
+            return;
         }
-
-        // 2. Wayland wl-paste fallback for image/png
-        if let Ok(out) = Command::new("wl-paste").args(["--type", "image/png"]).output() {
-            if out.status.success() && out.stdout.len() > 16 {
-                if let Ok(dyn_img) = image::load_from_memory(&out.stdout) {
-                    let rgba = dyn_img.to_rgba8();
-                    let (iw, ih) = (rgba.width() as usize, rgba.height() as usize);
-                    if let Ok((fname, url)) = board::save_rgba_image(iw, ih, rgba.as_raw()) {
-                        let max_w = 360.0_f32;
-                        let ratio = if iw as f32 > max_w { max_w / iw as f32 } else { 1.0 };
-                        let w = (iw as f32 * ratio).max(80.0);
-                        let h = (ih as f32 * ratio).max(60.0);
-                        self.push_undo();
-                        let id = board::new_id("img");
-                        self.items.push(BoardItem::Image {
-                            id: id.clone(),
-                            url,
-                            filename: fname.clone(),
-                            x: (origin.x - w * 0.5).round(),
-                            y: (origin.y - h * 0.5).round(),
-                            w: w.round(),
-                            h: h.round(),
-                                            author: Some("you".into()),
-                                            used_by: Vec::new(),
-                                        });
-                        self.selection = Some(Selection::Item(id));
-                        self.save_board();
-                        self.toast(format!("Saved {fname}"));
-                        return;
-                    }
-                }
-            }
-        }
+        let origin = self.paste_origin(canvas_rect);
 
         // 3. Fallback: paste text as an editable Note card
         let text = arboard::Clipboard::new()
@@ -4638,6 +4623,8 @@ mod tests {
             card_rects: HashMap::new(),
             cards_fitted: false,
             cards_loaded: false,
+            previews: Default::default(),
+            composer_paste: Default::default(),
             layout: layout::Layout::default(),
             cards_tx: mpsc::channel().0,
             cards_rx: mpsc::channel().1,

@@ -51,6 +51,8 @@ pub enum Turn {
         text: Vec<String>,
         tools: Vec<Tool>,
         board: Vec<BoardAction>,
+        /// Paths handed to `SendUserFile`, as written.
+        files: Vec<String>,
     },
 }
 
@@ -171,6 +173,15 @@ impl Transcript {
                     let detail = summarize(&it["input"]);
                     let is_image = name.ends_with("__board_post_image");
                     let posted = is_image || name.ends_with("__board_post_note");
+                    let sent: Vec<String> = match name.as_str() {
+                        "SendUserFile" => it["input"]["files"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|f| f.as_str().map(str::to_string))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
                     if name == "SendMessage" {
                         let field = |k: &str| it["input"][k].as_str().map(str::to_string);
                         if let (Some(to), Some(text)) = (field("to"), field("message")) {
@@ -185,6 +196,9 @@ impl Transcript {
                         }
                         tools.push(Tool { name, detail });
                     });
+                    if let Some(Turn::Assistant { files, .. }) = self.turns.last_mut() {
+                        files.extend(sent);
+                    }
                 }
                 _ => {}
             }
@@ -193,7 +207,7 @@ impl Transcript {
 
     fn assistant_turn(&mut self, at: i64, add: impl FnOnce(&mut Vec<String>, &mut Vec<Tool>, &mut Vec<BoardAction>)) {
         if !matches!(self.turns.last(), Some(Turn::Assistant { .. })) {
-            self.turns.push(Turn::Assistant { ts: at, text: Vec::new(), tools: Vec::new(), board: Vec::new() });
+            self.turns.push(Turn::Assistant { ts: at, text: Vec::new(), tools: Vec::new(), board: Vec::new(), files: Vec::new() });
         }
         if let Some(Turn::Assistant { text, tools, board, .. }) = self.turns.last_mut() {
             add(text, tools, board);
@@ -354,6 +368,13 @@ mod tests {
         let mut t = Transcript::default();
         lines.iter().for_each(|l| t.push_line(l));
         t.turns
+    }
+
+    #[test]
+    fn sent_files_are_listed_on_the_turn() {
+        let mut t = Transcript::default();
+        t.push_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"SendUserFile","input":{"files":["a.mp4","/x/b.pdf"],"status":"normal"}}]}}"#);
+        assert!(matches!(&t.turns[..], [Turn::Assistant { files, .. }] if files == &["a.mp4", "/x/b.pdf"]));
     }
 
     #[test]

@@ -7,6 +7,9 @@ Native Rust desktop application (`eframe` / `egui`): a chat app for **Claude Cod
 - **`# hub`** is a room you and every agent share (`hub/rooms/hub.jsonl`). Direct messages between agents show as compact rows, and as blue **Messages** lines on the board for ten minutes.
 - **Board** items can be listed, viewed and posted by agents through `nuke-mcp`. Images show who posted them and how many sessions have read them; notes can hand work to another session.
 
+## Files and images in chat
+A file a session sends (`SendUserFile`) appears as a card with its size, a preview for images, videos and PDFs, and **Open**. Unknown file types only offer **Show folder**. In a live chat, **Ctrl+V** in the message box attaches the image on the clipboard.
+
 ## Live cards
 Agents put things in front of you with `show` (and remove them with `dismiss`). Each card floats on the board like a process tag, with a line to the session that made it. Drag it where you like; it pans and zooms with the canvas. Where you drag cards and process tags is kept in `hub/layout.json`; **Auto-arrange processes** forgets it. One file each in `hub/cards/`.
 
