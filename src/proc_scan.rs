@@ -125,6 +125,8 @@ pub struct ClaudeInfo {
     pub git: Option<GitInfo>,
     pub collisions: Vec<String>,
     pub session: ClaudeSession,
+    /// The exact `.jsonl` for this session id; `None` rather than a guess.
+    pub transcript: Option<PathBuf>,
     pub agys: Vec<AgyInfo>,
     pub other_children: Vec<ChildProc>,
 }
@@ -373,7 +375,8 @@ impl ProcScanner {
                 cwds_to_check.insert(real_cwd.to_string());
             }
             let session_id = meta.as_ref().map(|m| m.session_id.as_str()).unwrap_or("");
-            let mut session = read_claude_session(*cpid, real_cwd, session_id);
+            let transcript = find_transcript(real_cwd, session_id);
+            let mut session = read_claude_session(transcript.as_deref(), real_cwd);
             let proj = basename(real_cwd);
             let meta_name = meta.as_ref().map(|m| m.name.as_str()).unwrap_or("");
             let raw_title = if !meta_name.is_empty() {
@@ -416,6 +419,7 @@ impl ProcScanner {
                     git: None,
                     collisions: Vec::new(),
                     session,
+                    transcript,
                     agys: Vec::new(),
                     other_children: Vec::new(),
                 },
@@ -1400,32 +1404,33 @@ fn read_claude_session_meta(pid: i32) -> Option<ClaudeSessionMeta> {
     parse_claude_session_meta_str(&raw, now_epoch() * 1000.0)
 }
 
-fn read_claude_session(_pid: i32, cwd: &str, session_id: &str) -> ClaudeSession {
+fn find_transcript(cwd: &str, session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty() {
+        return None;
+    }
+    let projects = dirs::home_dir()?.join(".claude/projects");
+    let name = format!("{session_id}.jsonl");
+    let direct = projects.join(encode_cwd_for_claude(cwd)).join(&name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    // Worktree fallback: Claude updates `cwd` in sessions/<pid>.json when entering a worktree,
+    // but keeps writing the .jsonl file under the original project directory.
+    fs::read_dir(projects)
+        .ok()?
+        .flatten()
+        .find_map(|e| Some(e.path().join(&name)).filter(|c| c.is_file()))
+}
+
+/// The summary shown on nodes and in the Inspector; falls back to the newest file in the
+/// project folder when the session id is unknown.
+fn read_claude_session(exact: Option<&Path>, cwd: &str) -> ClaudeSession {
     let Some(home) = dirs::home_dir() else {
         return ClaudeSession::default();
     };
     let proj_dir = home.join(".claude/projects").join(encode_cwd_for_claude(cwd));
-    let exact_path = if !session_id.is_empty() {
-        let p = proj_dir.join(format!("{session_id}.jsonl"));
-        if p.is_file() {
-            Some(p)
-        } else {
-            // Worktree fallback: Claude updates `cwd` in sessions/<pid>.json when entering a worktree,
-            // but keeps writing the .jsonl file under the original project directory.
-            fs::read_dir(home.join(".claude/projects"))
-                .ok()
-                .and_then(|entries| {
-                    entries.flatten().find_map(|e| {
-                        let cand = e.path().join(format!("{session_id}.jsonl"));
-                        if cand.is_file() { Some(cand) } else { None }
-                    })
-                })
-        }
-    } else {
-        None
-    };
-    let path_owned = if let Some(p) = exact_path {
-        p
+    let path_owned = if let Some(p) = exact {
+        p.to_path_buf()
     } else {
         let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
         if let Ok(entries) = fs::read_dir(&proj_dir) {

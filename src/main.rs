@@ -1,5 +1,6 @@
 mod app;
 mod board;
+mod chat;
 mod proc_scan;
 mod theme;
 

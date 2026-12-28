@@ -31,7 +31,11 @@ impl NukeApp {
                 None => ("No session".to_string(), "Start one with New session (Ctrl+N)".to_string()),
             },
         };
-        let title = if self.tab == Tab::Table { "Processes".to_string() } else { title };
+        let (title, sub) = if self.tab == Tab::Table {
+            ("Processes".to_string(), format!("{} running on {}", self.state.total_procs, self.state.hostname))
+        } else {
+            (title, sub)
+        };
         ui.vertical(|ui| {
             ui.add_space(9.0);
             ui.spacing_mut().item_spacing.y = 1.0;

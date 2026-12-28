@@ -1,9 +1,11 @@
 mod board_pane;
+mod chat_view;
 mod icons;
 mod sidebar;
 mod toolbar;
 
 use crate::board::{self, BoardItem};
+use crate::chat;
 use crate::proc_scan::{
     list_saved_claude_sessions, AgentStatus, ClaudeInfo, ProcScanner, SavedClaudeSession,
     SystemState,
@@ -326,6 +328,13 @@ pub struct NukeApp {
     board_full: bool,
     last_canvas_rect: Rect,
 
+    // Conversation of the open session, read by `chat::spawn_reader`.
+    chat_tx: Sender<Option<std::path::PathBuf>>,
+    chat_rx: Receiver<chat::Snapshot>,
+    chat_path: Option<std::path::PathBuf>,
+    chat_turns: std::sync::Arc<Vec<chat::Turn>>,
+    chat_truncated: bool,
+
     // Canvas camera
     pan: Vec2,
     zoom: f32,
@@ -407,6 +416,9 @@ impl NukeApp {
             }
         });
 
+        let ctx_chat = cc.egui_ctx.clone();
+        let (chat_tx, chat_rx) = chat::spawn_reader(move || ctx_chat.request_repaint());
+
         let state = SystemState {
             hostname: "scanning…".to_string(),
             ..Default::default()
@@ -434,6 +446,11 @@ impl NukeApp {
             board_open: true,
             board_full: false,
             last_canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(560.0, 700.0)),
+            chat_tx,
+            chat_rx,
+            chat_path: None,
+            chat_turns: Default::default(),
+            chat_truncated: false,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
             initialized_fit: false,
@@ -3231,10 +3248,13 @@ impl NukeApp {
     }
 
     fn draw_center(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(BG_CHAT)).show(ctx, |ui| {
-            ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("The conversation appears here.").color(TEXT_3));
-            });
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(BG_CHAT)).show(ctx, |ui| match self.view {
+            View::Session => self.draw_session(ui),
+            View::Room => {
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new("The room appears here.").color(TEXT_3));
+                });
+            }
         });
     }
 
@@ -3367,6 +3387,7 @@ impl NukeApp {
 impl eframe::App for NukeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
+        self.sync_chat();
         let focused = ctx.input(|i| i.focused);
         if self.refresh_secs > 0 && self.last_refresh.elapsed() >= Duration::from_secs(self.refresh_secs) {
             self.refresh();
@@ -4313,6 +4334,11 @@ mod tests {
             board_open: true,
             board_full: false,
             last_canvas_rect: Rect::NOTHING,
+            chat_tx: mpsc::channel().0,
+            chat_rx: mpsc::channel().1,
+            chat_path: None,
+            chat_turns: Default::default(),
+            chat_truncated: false,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
             initialized_fit: false,
