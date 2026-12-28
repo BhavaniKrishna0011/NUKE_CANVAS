@@ -104,7 +104,13 @@ enum DragMode {
     Node { id: String, start_world: Pos2, orig: Pos2 },
     Items { ids: Vec<String>, start_world: Pos2, orig_snapshot: Vec<BoardItem>, last_world: Pos2 },
     Marquee { start_world: Pos2, cur_world: Pos2 },
-    Handle { id: String, handle: HandleKind, orig_snapshot: Vec<BoardItem> },
+    Handle {
+        id: String,
+        handle: HandleKind,
+        start_world: Pos2,
+        active: bool,
+        orig_snapshot: Vec<BoardItem>,
+    },
     DrawNew { id: String },
     Erase { changed: bool },
 }
@@ -2404,12 +2410,11 @@ impl NukeApp {
                         if let Some(item) = self.items.iter().find(|it| it.id() == sid) {
                             if let Some(hk) = self.hit_test_handle(wp, item) {
                                 let orig_snapshot = self.items.clone();
-                                if let Some(it) = self.items.iter_mut().find(|it| it.id() == sid) {
-                                    it.normalize();
-                                }
                                 self.drag = Some(DragMode::Handle {
                                     id: sid,
                                     handle: hk,
+                                    start_world: wp,
+                                    active: false,
                                     orig_snapshot,
                                 });
                                 return;
@@ -2556,11 +2561,23 @@ impl NukeApp {
                     DragMode::Marquee { start_world, .. } => {
                         self.drag = Some(DragMode::Marquee { start_world, cur_world: wp });
                     }
-                    DragMode::Handle { id, handle, orig_snapshot } => {
-                        if let Some(it) = self.items.iter_mut().find(|x| x.id() == id) {
-                            apply_handle_drag(it, handle, wp);
+                    DragMode::Handle { id, handle, start_world, active, orig_snapshot } => {
+                        let now_active = should_apply_handle_drag(active, start_world, wp);
+                        if now_active {
+                            if let Some(it) = self.items.iter_mut().find(|x| x.id() == id) {
+                                if !active {
+                                    it.normalize();
+                                }
+                                apply_handle_drag(it, handle, wp);
+                            }
                         }
-                        self.drag = Some(DragMode::Handle { id, handle, orig_snapshot });
+                        self.drag = Some(DragMode::Handle {
+                            id,
+                            handle,
+                            start_world,
+                            active: now_active,
+                            orig_snapshot,
+                        });
                     }
                     DragMode::DrawNew { id } => {
                         if let Some(it) = self.items.iter_mut().find(|x| x.id() == id) {
@@ -2620,13 +2637,15 @@ impl NukeApp {
                             self.selection = last.map(Selection::Item);
                         }
                     }
-                    DragMode::Handle { id, orig_snapshot, .. } => {
-                        if let Some(it) = self.items.iter_mut().find(|it| it.id() == id) {
-                            it.normalize();
-                        }
-                        if self.items != orig_snapshot {
-                            self.push_undo_snapshot(orig_snapshot);
-                            self.save_board();
+                    DragMode::Handle { id, active, orig_snapshot, .. } => {
+                        if active {
+                            if let Some(it) = self.items.iter_mut().find(|it| it.id() == id) {
+                                it.normalize();
+                            }
+                            if self.items != orig_snapshot {
+                                self.push_undo_snapshot(orig_snapshot);
+                                self.save_board();
+                            }
                         }
                     }
                     DragMode::DrawNew { id } => {
@@ -3452,6 +3471,10 @@ fn item_handles(item: &BoardItem, wr: Rect) -> Vec<(HandleKind, Pos2)> {
     }
 }
 
+fn should_apply_handle_drag(already_active: bool, start_world: Pos2, cur_world: Pos2) -> bool {
+    already_active || start_world.distance(cur_world) > 1.5
+}
+
 fn apply_handle_drag(item: &mut BoardItem, handle: HandleKind, wp: Pos2) {
     match (item, handle) {
         (BoardItem::Rect { x1, y1, .. }, HandleKind::TL) => {
@@ -3984,5 +4007,18 @@ mod tests {
         assert_eq!(undo.len(), 80);
         assert_eq!(undo[0][0].id(), "r5");
         assert_eq!(undo[79][0].id(), "r84");
+    }
+
+    #[test]
+    fn handle_drag_requires_threshold_then_stays_active() {
+        let start = Pos2::new(100.0, 100.0);
+        // No movement or within <= 1.5 world units: does not apply
+        assert!(!should_apply_handle_drag(false, start, start));
+        assert!(!should_apply_handle_drag(false, start, Pos2::new(101.5, 100.0)));
+        // Past 1.5 world units: activates
+        assert!(should_apply_handle_drag(false, start, Pos2::new(101.6, 100.0)));
+        // Once active, keeps applying even if pointer returns to press point
+        assert!(should_apply_handle_drag(true, start, start));
+        assert!(should_apply_handle_drag(true, start, Pos2::new(100.5, 100.0)));
     }
 }
