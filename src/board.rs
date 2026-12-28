@@ -276,10 +276,20 @@ pub fn list_boards() -> Vec<String> {
 pub fn load_board_named(name: &str) -> Vec<BoardItem> {
     ensure_hub();
     let p = board_path_for(name);
-    let Ok(raw) = fs::read_to_string(p) else {
+    let Ok(raw) = fs::read_to_string(&p) else {
         return Vec::new();
     };
-    serde_json::from_str::<Vec<BoardItem>>(&raw).unwrap_or_default()
+    match serde_json::from_str::<Vec<BoardItem>>(&raw) {
+        Ok(items) => items,
+        Err(_) => {
+            if !raw.trim().is_empty() {
+                let ts = Local::now().format("%Y%m%d-%H%M%S");
+                let backup = p.with_extension(format!("corrupt-{ts}.json"));
+                let _ = fs::copy(&p, backup);
+            }
+            Vec::new()
+        }
+    }
 }
 
 pub fn save_board_named(name: &str, items: &[BoardItem]) {

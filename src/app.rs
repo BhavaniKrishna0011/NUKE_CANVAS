@@ -188,6 +188,7 @@ pub struct NukeApp {
     last_pointer_world: Option<Pos2>,
     clipboard_note_toast: Option<(String, Instant)>,
     confirm_kill: Option<(i32, Instant)>,
+    confirm_del_board: Option<(String, Instant)>,
     anim_start: Instant,
 
     // Table state
@@ -271,6 +272,7 @@ impl NukeApp {
             last_pointer_world: None,
             clipboard_note_toast: None,
             confirm_kill: None,
+            confirm_del_board: None,
             anim_start: Instant::now(),
             search: String::new(),
             role_filter: 0,
@@ -299,10 +301,16 @@ impl NukeApp {
     }
 
     fn switch_board(&mut self, name: &str) {
+        self.switch_board_inner(name, true);
+    }
+
+    fn switch_board_inner(&mut self, name: &str, save_current: bool) {
         if name == self.active_board {
             return;
         }
-        self.save_board();
+        if save_current {
+            self.save_board();
+        }
         self.active_board = name.to_string();
         self.items = board::load_board_named(name);
         self.undo_stack.clear();
@@ -805,63 +813,99 @@ impl NukeApp {
         if wants_kb {
             return;
         }
+        let mut do_copy = false;
+        let mut do_paste = false;
+        let mut do_undo = false;
+        let mut do_redo = false;
+        let mut do_delete = false;
+        let mut do_fit = false;
+        let mut new_tool: Option<Tool> = None;
+
         ctx.input(|i| {
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Copy => do_copy = true,
+                    egui::Event::Paste(_) => do_paste = true,
+                    _ => {}
+                }
+            }
             if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Z) {
                 if i.modifiers.shift {
-                    self.redo();
+                    do_redo = true;
                 } else {
-                    self.undo();
+                    do_undo = true;
                 }
                 return;
             }
             if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Y) {
-                self.redo();
+                do_redo = true;
                 return;
             }
             if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::C) && self.tab == Tab::Canvas {
-                self.copy_selected_items();
-                return;
+                do_copy = true;
             }
             if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::V) && self.tab == Tab::Canvas {
-                if !self.paste_copied_items() {
-                    self.paste_from_clipboard(canvas_rect);
-                }
-                return;
+                do_paste = true;
             }
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
-                if !self.selected_items.is_empty() {
-                    self.push_undo();
-                    let rm = self.selected_items.clone();
-                    self.items.retain(|it| !rm.contains(it.id()));
-                    self.selected_items.clear();
-                    self.selection = None;
-                    self.save_board();
-                } else if let Some(Selection::Item(id)) = self.selection.clone() {
-                    self.push_undo();
-                    self.items.retain(|it| it.id() != id);
-                    self.selection = None;
-                    self.save_board();
-                }
-                return;
+                do_delete = true;
             }
             if i.key_pressed(Key::Escape) || i.key_pressed(Key::Num1) {
-                self.tool = Tool::Select;
+                new_tool = Some(Tool::Select);
             } else if i.key_pressed(Key::Num2) {
-                self.tool = Tool::Hand;
+                new_tool = Some(Tool::Hand);
             } else if i.key_pressed(Key::Num3) {
-                self.tool = Tool::Rect;
+                new_tool = Some(Tool::Rect);
             } else if i.key_pressed(Key::Num4) {
-                self.tool = Tool::Arrow;
+                new_tool = Some(Tool::Arrow);
             } else if i.key_pressed(Key::Num5) {
-                self.tool = Tool::Pen;
+                new_tool = Some(Tool::Pen);
             } else if i.key_pressed(Key::Num6) {
-                self.tool = Tool::Text;
+                new_tool = Some(Tool::Text);
             } else if i.key_pressed(Key::Num7) {
-                self.tool = Tool::Eraser;
+                new_tool = Some(Tool::Eraser);
             } else if i.key_pressed(Key::Num0) {
-                self.fit_view(canvas_rect);
+                do_fit = true;
             }
         });
+
+        if do_undo {
+            self.undo();
+            return;
+        }
+        if do_redo {
+            self.redo();
+            return;
+        }
+        if do_copy && self.tab == Tab::Canvas {
+            self.copy_selected_items();
+        }
+        if do_paste && self.tab == Tab::Canvas {
+            if !self.paste_copied_items() {
+                self.paste_from_clipboard(canvas_rect);
+            }
+        }
+        if do_delete {
+            if !self.selected_items.is_empty() {
+                self.push_undo();
+                let rm = self.selected_items.clone();
+                self.items.retain(|it| !rm.contains(it.id()));
+                self.selected_items.clear();
+                self.selection = None;
+                self.save_board();
+            } else if let Some(Selection::Item(id)) = self.selection.clone() {
+                self.push_undo();
+                self.items.retain(|it| it.id() != id);
+                self.selection = None;
+                self.save_board();
+            }
+        }
+        if let Some(t) = new_tool {
+            self.tool = t;
+        }
+        if do_fit {
+            self.fit_view(canvas_rect);
+        }
     }
 
     fn item_bbox(&self, item: &BoardItem) -> Rect {
@@ -1005,10 +1049,25 @@ impl NukeApp {
                             self.renaming_board = Some((name.clone(), name.clone(), true));
                         }
                         if is_active && name != "Main" {
-                            if ui.add(egui::Button::new(egui::RichText::new("×").size(11.0).color(DIM)).frame(false)).clicked() {
-                                board::delete_board(&name);
-                                self.boards = board::list_boards();
-                                self.switch_board("Main");
+                            let armed = self
+                                .confirm_del_board
+                                .as_ref()
+                                .is_some_and(|(bn, until)| bn == &name && Instant::now() < *until);
+                            let lbl = if armed { "delete?" } else { "×" };
+                            let col = if armed { N8N } else { DIM };
+                            if ui
+                                .add(egui::Button::new(egui::RichText::new(lbl).size(11.0).color(col)).frame(false))
+                                .on_hover_text(if armed { "Click again to delete board" } else { "Delete board" })
+                                .clicked()
+                            {
+                                if armed {
+                                    board::delete_board(&name);
+                                    self.confirm_del_board = None;
+                                    self.boards = board::list_boards();
+                                    self.switch_board_inner("Main", false);
+                                } else {
+                                    self.confirm_del_board = Some((name.clone(), Instant::now() + Duration::from_secs(4)));
+                                }
                             }
                         }
                     }
@@ -1136,12 +1195,27 @@ impl NukeApp {
                     cmd.arg(self.launcher.name.trim());
                 }
             }
-            if !self.launcher.prompt.trim().is_empty() {
-                cmd.arg(self.launcher.prompt.trim());
+            let prompt_trimmed = self.launcher.prompt.trim();
+            if !prompt_trimmed.is_empty() {
+                // Separate positional prompt with `--` so --remote-control never consumes it as a name
+                cmd.arg("--").arg(prompt_trimmed);
             }
-            cmd.stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
+            let log_file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/nuke-claude-launch.log")
+                .ok();
+            cmd.stdin(std::process::Stdio::null());
+            if let Some(f) = log_file {
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(f).stderr(f2);
+                } else {
+                    cmd.stdout(std::process::Stdio::null()).stderr(f);
+                }
+            } else {
+                cmd.stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+            }
             match cmd.spawn() {
                 Ok(mut child) => {
                     let pid = child.id();
@@ -1149,7 +1223,7 @@ impl NukeApp {
                     thread::spawn(move || { let _ = child.wait(); });
                     self.toast(format!("Launched Claude (PID {pid})"));
                     self.launcher.prompt.clear();
-                    self.launcher.status = format!("Started PID {pid}");
+                    self.launcher.status = format!("Started PID {pid} (log: /tmp/nuke-claude-launch.log)");
                     self.launcher.open = false;
                     self.refresh();
                 }
