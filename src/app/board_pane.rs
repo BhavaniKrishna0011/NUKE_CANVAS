@@ -21,6 +21,9 @@ impl NukeApp {
     }
 
     fn board_contents(&mut self, ui: &mut Ui) {
+        if self.draw_docs(ui) {
+            return;
+        }
         egui::TopBottomPanel::top("board_header")
             .exact_height(48.0)
             .frame(egui::Frame::none().fill(BG_BOARD).inner_margin(egui::Margin { left: 18.0, right: 12.0, top: 0.0, bottom: 0.0 }))

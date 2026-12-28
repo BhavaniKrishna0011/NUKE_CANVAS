@@ -1,6 +1,7 @@
 mod board_io;
 mod board_pane;
 mod cards_view;
+mod docs;
 mod chat_view;
 mod files;
 mod room_view;
@@ -376,6 +377,7 @@ pub struct NukeApp {
     /// The first read of the cards has arrived.
     cards_loaded: bool,
     previews: files::Previews,
+    docs: docs::Docs,
     composer_paste: PasteDetector,
     /// Where the person dragged things (see `layout`).
     layout: layout::Layout,
@@ -524,6 +526,7 @@ impl NukeApp {
             cards_fitted: false,
             cards_loaded: false,
             previews: Default::default(),
+            docs: Default::default(),
             composer_paste: Default::default(),
             layout: layout::Layout::open(crate::board::hub_dir().join("layout.json")),
             cards_tx,
@@ -4624,6 +4627,7 @@ mod tests {
             cards_fitted: false,
             cards_loaded: false,
             previews: Default::default(),
+            docs: Default::default(),
             composer_paste: Default::default(),
             layout: layout::Layout::default(),
             cards_tx: mpsc::channel().0,

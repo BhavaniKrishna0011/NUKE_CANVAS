@@ -100,6 +100,8 @@ impl NukeApp {
             });
         }
         let mut show = None;
+        // (who wrote it, the path), since a path is relative to the writer's directory.
+        let mut follow: Option<(String, String)> = None;
         for (i, (ts, entry)) in list.iter().enumerate() {
             match entry {
                 Entry::Said(r) => {
@@ -114,7 +116,9 @@ impl NukeApp {
                                 ui.label(egui::RichText::new(who).font(theme::semibold(13.0)).color(TEXT));
                                 ui.label(egui::RichText::new(clock(*ts)).size(12.0).color(TEXT_3));
                             });
-                            markdown(ui, &r.text, TEXT);
+                            if let Some(link) = markdown(ui, &r.text, TEXT) {
+                                follow = Some((r.from.clone(), link));
+                            }
                             if r.kind == Kind::BoardRef {
                                 if let Some(id) = &r.item_id {
                                     if ui.link("Show").clicked() {
@@ -125,16 +129,26 @@ impl NukeApp {
                         });
                     });
                 }
-                Entry::Direct(d) => self.direct_row(ui, i, d),
+                Entry::Direct(d) => {
+                    if let Some(link) = self.direct_row(ui, i, d) {
+                        follow = Some((d.from.clone(), link));
+                    }
+                }
             }
         }
         if let Some(id) = show {
             self.show_on_board(&id);
         }
+        if let Some((from, link)) = follow {
+            let writer = self.state.claudes.iter().find(|c| is_session(c, &from));
+            let cwd = writer.map(|c| c.cwd.clone()).unwrap_or_default();
+            self.open_doc(ui.ctx(), &cwd, &link);
+        }
     }
 
     /// `api-worker sent Docs review a direct message` with **View**.
-    fn direct_row(&mut self, ui: &mut Ui, i: usize, d: &Direct) {
+    fn direct_row(&mut self, ui: &mut Ui, i: usize, d: &Direct) -> Option<String> {
+        let mut follow = None;
         let id = egui::Id::new(("direct", i, d.ts));
         let mut open = ui.data(|x| x.get_temp::<bool>(id)).unwrap_or(false);
         ui.vertical(|ui| {
@@ -156,10 +170,15 @@ impl NukeApp {
             if open {
                 ui.horizontal_top(|ui| {
                     ui.add_space(64.0);
-                    ui.vertical(|ui| markdown(ui, &d.text, TEXT_2));
+                    ui.vertical(|ui| {
+                        if let Some(link) = markdown(ui, &d.text, TEXT_2) {
+                            follow = Some(link);
+                        }
+                    });
                 });
             }
         });
+        follow
     }
 
     fn room_box(&mut self, ui: &mut Ui) {

@@ -10,6 +10,8 @@ Native Rust desktop application (`eframe` / `egui`): a chat app for **Claude Cod
 ## Files and images in chat
 A file a session sends (`SendUserFile`) appears as a card with its size, a preview for images, videos and PDFs, and **Open**. Unknown file types only offer **Show folder**. In a live chat, **Ctrl+V** in the message box attaches the image on the clipboard.
 
+Paths of `.md` files in a reply or in `# hub` are links. Clicking one opens a reader in a tab beside the board; **×** closes it.
+
 ## Live cards
 Agents put things in front of you with `show` (and remove them with `dismiss`). Each card floats on the board like a process tag, with a line to the session that made it. Drag it where you like; it pans and zooms with the canvas. Where you drag cards and process tags is kept in `hub/layout.json`; **Auto-arrange processes** forgets it. One file each in `hub/cards/`.
 

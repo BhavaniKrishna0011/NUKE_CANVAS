@@ -7,7 +7,7 @@ use super::{board_io, short_name, NukeApp};
 use crate::board::BoardItem;
 use crate::chat::{self, Tool, Turn};
 use crate::proc_scan::{AgentStatus, ClaudeInfo};
-use crate::theme::{self, ACCENT, BG_CHAT, BORDER, SEPARATOR, SURFACE, TEXT, TEXT_2, TEXT_3, WAIT};
+use crate::theme::{self, ACCENT, BG_CHAT, BORDER, SEPARATOR, SURFACE, TEXT, TEXT_2, TEXT_3, WAIT, LINK};
 use chrono::{Local, TimeZone};
 use std::time::{Duration, Instant};
 use egui::text::{LayoutJob, TextFormat};
@@ -90,13 +90,46 @@ fn text_style(font: FontId, color: egui::Color32) -> TextFormat {
     TextFormat { font_id: font, color, line_height: Some(BODY * 1.55), valign: Align::Center, ..Default::default() }
 }
 
+/// A link in a laid-out paragraph: its character range and the path it points to.
+type Link = (std::ops::Range<usize>, String);
+
+/// The markdown file a word points at: `notes.md`, `[label](dir/notes.md)`, `a.md:12`.
+pub fn doc_path(word: &str) -> Option<&str> {
+    let word = match word.split_once("](") {
+        Some((_, target)) => target.split(')').next()?,
+        None => word.trim_matches(|c: char| "()[]<>\"'.,;:!?*".contains(c)),
+    };
+    let word = word.split_once(".md:").map_or(word, |(stem, _)| &word[..stem.len() + 3]);
+    let web = word.contains("://");
+    (!web && word.len() > 3 && word.to_ascii_lowercase().ends_with(".md")).then_some(word)
+}
+
+/// Appends `text`, turning paths of markdown files into links.
+fn linked(job: &mut LayoutJob, text: &str, style: &TextFormat, links: &mut Vec<Link>) {
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end();
+        match doc_path(word) {
+            Some(path) => {
+                let start = job.text.chars().count();
+                let mut link = style.clone();
+                link.color = LINK;
+                link.underline = Stroke::new(1.0_f32, LINK);
+                job.append(word, 0.0, link);
+                links.push((start..job.text.chars().count(), path.to_string()));
+                job.append(&piece[word.len()..], 0.0, style.clone());
+            }
+            None => job.append(piece, 0.0, style.clone()),
+        }
+    }
+}
+
 /// Appends one line with `` `code` `` and `**bold**` spans.
-fn inline(job: &mut LayoutJob, line: &str, base: &TextFormat) {
+fn inline(job: &mut LayoutJob, line: &str, base: &TextFormat, links: &mut Vec<Link>) {
     for (i, chunk) in line.split('`').enumerate() {
         if i % 2 == 1 {
             let mut code = text_style(FontId::monospace(13.0), TEXT);
             code.background = SURFACE;
-            job.append(chunk, 0.0, code);
+            linked(job, chunk, &code, links);
             continue;
         }
         for (j, part) in chunk.split("**").enumerate() {
@@ -104,15 +137,33 @@ fn inline(job: &mut LayoutJob, line: &str, base: &TextFormat) {
             if j % 2 == 1 {
                 style.font_id = theme::semibold(base.font_id.size);
             }
-            job.append(part, 0.0, style);
+            linked(job, part, &style, links);
         }
     }
+}
+
+/// A selectable paragraph. Returns the link clicked, if any.
+fn paragraph(ui: &mut Ui, job: LayoutJob, links: &[Link]) -> Option<String> {
+    let (at, galley, response) = egui::Label::new(job).sense(Sense::click_and_drag()).layout_in_ui(ui);
+    let over = response.hover_pos().and_then(|p| {
+        let cursor = galley.cursor_from_pos(p - at);
+        // The nearest character is found even from far away, so check the pointer is on it.
+        let near = galley.pos_from_cursor(&cursor).expand2(Vec2::new(10.0, 0.0)).contains((p - at).to_pos2());
+        links.iter().find(|(range, _)| near && range.contains(&cursor.ccursor.index))
+    });
+    egui::text_selection::LabelSelectionState::label_text_selection(
+        ui, &response, at, galley.clone(), TEXT, Stroke::NONE,
+    );
+    let (_, path) = over?;
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    response.clicked().then(|| path.clone())
 }
 
 /// A fenced block or a run of prose.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Block<'a> {
     Prose(Vec<&'a str>),
+    Table(Vec<&'a str>),
     Code(Vec<&'a str>),
 }
 
@@ -139,13 +190,62 @@ pub fn blocks(text: &str) -> Vec<Block<'_>> {
     if !lines.is_empty() {
         out.push(if code { Block::Code(lines) } else { Block::Prose(lines) });
     }
+    out.into_iter().flat_map(split_tables).collect()
+}
+
+/// Lifts runs of `|` lines out of prose.
+fn split_tables(block: Block<'_>) -> Vec<Block<'_>> {
+    let Block::Prose(lines) = block else { return vec![block] };
+    let mut out: Vec<Block<'_>> = Vec::new();
+    for line in lines {
+        let row = line.trim_start().starts_with('|');
+        match out.last_mut() {
+            Some(Block::Table(rows)) if row => rows.push(line),
+            Some(Block::Prose(prose)) if !row => prose.push(line),
+            _ if row => out.push(Block::Table(vec![line])),
+            _ => out.push(Block::Prose(vec![line])),
+        }
+    }
     out
 }
 
-/// Basic markdown: paragraphs, headings, bullets, inline code, bold and fenced code.
-pub fn markdown(ui: &mut Ui, text: &str, color: egui::Color32) {
+/// The cells of each table row, without the `|---|` line.
+fn cells(rows: &[&str]) -> Vec<Vec<String>> {
+    rows.iter()
+        .filter(|r| !r.chars().all(|c| "|-: ".contains(c)))
+        .map(|r| r.trim().trim_matches('|').split('|').map(|c| c.trim().to_string()).collect())
+        .collect()
+}
+
+/// Basic markdown: paragraphs, headings, bullets, tables, inline code, bold and fenced code.
+/// Returns the markdown link clicked, if any.
+pub fn markdown(ui: &mut Ui, text: &str, color: egui::Color32) -> Option<String> {
+    let mut clicked = None;
     for block in blocks(text) {
         match block {
+            Block::Table(rows) => {
+                let rows = cells(&rows);
+                let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                let width = (ui.available_width() / columns as f32 - 16.0).max(60.0);
+                egui::ScrollArea::horizontal().id_salt(("table", ui.next_auto_id())).show(ui, |ui| {
+                    egui::Grid::new(ui.next_auto_id()).striped(true).spacing(Vec2::new(16.0, 6.0)).show(ui, |ui| {
+                        for (i, row) in rows.iter().enumerate() {
+                            for cell in row {
+                                let font = if i == 0 { theme::semibold(13.0) } else { FontId::proportional(13.0) };
+                                let mut job = LayoutJob::default();
+                                let mut links = Vec::new();
+                                inline(&mut job, cell, &text_style(font, color), &mut links);
+                                job.wrap.max_width = width;
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(width);
+                                    clicked = clicked.take().or(paragraph(ui, job, &links));
+                                });
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
             Block::Code(lines) => {
                 egui::Frame::none()
                     .fill(SURFACE)
@@ -161,6 +261,7 @@ pub fn markdown(ui: &mut Ui, text: &str, color: egui::Color32) {
             }
             Block::Prose(lines) => {
                 let mut job = LayoutJob::default();
+                let mut links = Vec::new();
                 for (i, line) in lines.iter().enumerate() {
                     let body = text_style(FontId::proportional(BODY), color);
                     if i > 0 {
@@ -169,19 +270,20 @@ pub fn markdown(ui: &mut Ui, text: &str, color: egui::Color32) {
                     let trimmed = line.trim_start();
                     if let Some(head) = trimmed.strip_prefix('#') {
                         let head = head.trim_start_matches('#').trim();
-                        inline(&mut job, head, &text_style(theme::semibold(BODY), TEXT));
+                        inline(&mut job, head, &text_style(theme::semibold(BODY), TEXT), &mut links);
                     } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
                         job.append("•  ", (line.len() - trimmed.len()) as f32 * 4.0, body.clone());
-                        inline(&mut job, item, &body);
+                        inline(&mut job, item, &body, &mut links);
                     } else {
-                        inline(&mut job, line, &body);
+                        inline(&mut job, line, &body, &mut links);
                     }
                 }
                 job.wrap.max_width = ui.available_width();
-                ui.label(job);
+                clicked = clicked.take().or(paragraph(ui, job, &links));
             }
         }
     }
+    clicked
 }
 
 fn user_bubble(ui: &mut Ui, text: &str, images: usize) {
@@ -342,7 +444,9 @@ impl NukeApp {
                             tool_row(ui, egui::Id::new(("tools", c.pid, i)), tools);
                         }
                         for t in text {
-                            markdown(ui, t, BODY_COLOR);
+                            if let Some(link) = markdown(ui, t, BODY_COLOR) {
+                                self.open_doc(ui.ctx(), &c.cwd, &link);
+                            }
                         }
                         for file in files {
                             self.file_card(ui, &c.cwd, file);
@@ -749,6 +853,17 @@ mod tests {
         assert_eq!(composer_state(false, AgentStatus::Waiting), Composer::ReadOnly);
         assert_eq!(composer_state(true, AgentStatus::Waiting), Composer::Live { waiting: true });
         assert_eq!(composer_state(true, AgentStatus::Working), Composer::Live { waiting: false });
+    }
+
+    #[test]
+    fn markdown_paths_become_links() {
+        assert_eq!(doc_path("docs/a.md,"), Some("docs/a.md"));
+        assert_eq!(doc_path("(README.MD)."), Some("README.MD"));
+        assert_eq!(doc_path("[the plan](docs/plan.md)"), Some("docs/plan.md"));
+        assert_eq!(doc_path("a.md:12"), Some("a.md"));
+        assert_eq!(doc_path("https://x.io/a.md"), None);
+        assert_eq!(doc_path(".md"), None);
+        assert_eq!(cells(&["| a | b |", "|---|:-:|", "| 1 | 2 |"]), [["a", "b"], ["1", "2"]]);
     }
 
     #[test]
