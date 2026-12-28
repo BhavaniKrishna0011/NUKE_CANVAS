@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const HUB_DIR: &str = "/home/devils/NUKE/hub";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum BoardItem {
     Rect {
@@ -181,6 +181,17 @@ impl BoardItem {
         }
     }
 
+    pub fn normalize(&mut self) {
+        if let BoardItem::Rect { x1, y1, x2, y2, .. } = self {
+            if *x1 > *x2 {
+                std::mem::swap(x1, x2);
+            }
+            if *y1 > *y2 {
+                std::mem::swap(y1, y2);
+            }
+        }
+    }
+
     pub fn resolved_image_path(&self) -> Option<PathBuf> {
         let BoardItem::Image { filename, url, .. } = self else {
             return None;
@@ -210,21 +221,43 @@ pub fn hub_dir() -> PathBuf {
 }
 
 pub fn images_dir() -> PathBuf {
-    hub_dir().join("images")
+    images_dir_in(&hub_dir())
 }
 
+fn images_dir_in(base: &Path) -> PathBuf {
+    base.join("images")
+}
+
+#[allow(dead_code)]
 pub fn board_file() -> PathBuf {
-    hub_dir().join("board.json")
+    board_file_in(&hub_dir())
 }
 
+fn board_file_in(base: &Path) -> PathBuf {
+    base.join("board.json")
+}
+
+#[allow(dead_code)]
 pub fn boards_dir() -> PathBuf {
-    hub_dir().join("boards")
+    boards_dir_in(&hub_dir())
+}
+
+fn boards_dir_in(base: &Path) -> PathBuf {
+    base.join("boards")
+}
+
+fn trash_dir_in(base: &Path) -> PathBuf {
+    base.join("trash")
 }
 
 pub fn ensure_hub() {
-    let _ = fs::create_dir_all(images_dir());
-    let _ = fs::create_dir_all(boards_dir());
-    let bf = board_file();
+    ensure_hub_in(&hub_dir());
+}
+
+fn ensure_hub_in(base: &Path) {
+    let _ = fs::create_dir_all(images_dir_in(base));
+    let _ = fs::create_dir_all(boards_dir_in(base));
+    let bf = board_file_in(base);
     if !bf.exists() {
         let _ = fs::write(&bf, "[]\n");
     }
@@ -244,24 +277,28 @@ pub fn sanitize_board_name(name: &str) -> String {
     }
 }
 
-fn board_path_for(name: &str) -> PathBuf {
+fn board_path_for_in(base: &Path, name: &str) -> PathBuf {
     if name == "Main" {
-        board_file()
+        board_file_in(base)
     } else {
-        boards_dir().join(format!("{}.json", sanitize_board_name(name)))
+        boards_dir_in(base).join(format!("{}.json", sanitize_board_name(name)))
     }
 }
 
 pub fn list_boards() -> Vec<String> {
-    ensure_hub();
+    list_boards_in(&hub_dir())
+}
+
+fn list_boards_in(base: &Path) -> Vec<String> {
+    ensure_hub_in(base);
     let mut names = vec!["Main".to_string()];
-    if let Ok(entries) = fs::read_dir(boards_dir()) {
+    if let Ok(entries) = fs::read_dir(boards_dir_in(base)) {
         let mut extras = Vec::new();
         for e in entries.flatten() {
             let p = e.path();
             if p.extension().and_then(|s| s.to_str()) == Some("json") {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    if stem != "Main" && !stem.ends_with(".tmp") {
+                    if stem != "Main" && !stem.ends_with(".tmp") && !stem.contains(".corrupt-") {
                         extras.push(stem.to_string());
                     }
                 }
@@ -274,17 +311,26 @@ pub fn list_boards() -> Vec<String> {
 }
 
 pub fn load_board_named(name: &str) -> Vec<BoardItem> {
-    ensure_hub();
-    let p = board_path_for(name);
+    load_board_named_in(&hub_dir(), name)
+}
+
+fn load_board_named_in(base: &Path, name: &str) -> Vec<BoardItem> {
+    ensure_hub_in(base);
+    let p = board_path_for_in(base, name);
     let Ok(raw) = fs::read_to_string(&p) else {
         return Vec::new();
     };
     match serde_json::from_str::<Vec<BoardItem>>(&raw) {
-        Ok(items) => items,
+        Ok(mut items) => {
+            for item in &mut items {
+                item.normalize();
+            }
+            items
+        }
         Err(_) => {
             if !raw.trim().is_empty() {
                 let ts = Local::now().format("%Y%m%d-%H%M%S");
-                let backup = p.with_extension(format!("corrupt-{ts}.json"));
+                let backup = p.with_extension(format!("corrupt-{ts}.bak"));
                 let _ = fs::copy(&p, backup);
             }
             Vec::new()
@@ -293,11 +339,15 @@ pub fn load_board_named(name: &str) -> Vec<BoardItem> {
 }
 
 pub fn save_board_named(name: &str, items: &[BoardItem]) {
-    ensure_hub();
+    save_board_named_in(&hub_dir(), name, items);
+}
+
+fn save_board_named_in(base: &Path, name: &str, items: &[BoardItem]) {
+    ensure_hub_in(base);
     let Ok(json) = serde_json::to_string_pretty(items) else {
         return;
     };
-    let dst = board_path_for(name);
+    let dst = board_path_for_in(base, name);
     let tmp = dst.with_extension("json.tmp");
     if fs::write(&tmp, json).is_ok() {
         let _ = fs::rename(&tmp, dst);
@@ -305,6 +355,10 @@ pub fn save_board_named(name: &str, items: &[BoardItem]) {
 }
 
 pub fn rename_board(old: &str, new: &str) -> Result<String, String> {
+    rename_board_in(&hub_dir(), old, new)
+}
+
+fn rename_board_in(base: &Path, old: &str, new: &str) -> Result<String, String> {
     if old == "Main" {
         return Err("Cannot rename Main board".to_string());
     }
@@ -312,8 +366,8 @@ pub fn rename_board(old: &str, new: &str) -> Result<String, String> {
     if clean == "Main" {
         return Err("Reserved name".to_string());
     }
-    let src = board_path_for(old);
-    let dst = board_path_for(&clean);
+    let src = board_path_for_in(base, old);
+    let dst = board_path_for_in(base, &clean);
     if dst.exists() {
         return Err("Board already exists".to_string());
     }
@@ -321,11 +375,29 @@ pub fn rename_board(old: &str, new: &str) -> Result<String, String> {
     Ok(clean)
 }
 
-pub fn delete_board(name: &str) {
+pub fn delete_board(name: &str) -> Result<(), String> {
+    delete_board_in(&hub_dir(), name)
+}
+
+fn delete_board_in(base: &Path, name: &str) -> Result<(), String> {
     if name == "Main" {
-        return;
+        return Err("Cannot delete Main board".to_string());
     }
-    let _ = fs::remove_file(board_path_for(name));
+    let src = board_path_for_in(base, name);
+    if !src.exists() {
+        return Err("Board file does not exist".to_string());
+    }
+    let trash = trash_dir_in(base);
+    fs::create_dir_all(&trash).map_err(|e| e.to_string())?;
+    let clean = sanitize_board_name(name);
+    let ts = Local::now().format("%Y%m%d-%H%M%S");
+    let mut dst = trash.join(format!("{clean}-{ts}.json"));
+    let mut suffix = 1_u32;
+    while dst.exists() {
+        dst = trash.join(format!("{clean}-{ts}-{suffix}.json"));
+        suffix += 1;
+    }
+    fs::rename(&src, &dst).map_err(|e| e.to_string())
 }
 
 #[allow(dead_code)]
@@ -375,4 +447,161 @@ pub fn copy_image_to_hub(src: &Path) -> Result<(String, String, u32, u32), Strin
     let out = images_dir().join(&fname);
     fs::copy(src, &out).map_err(|e| e.to_string())?;
     Ok((fname.clone(), format!("/hub/images/{fname}"), w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempHub(PathBuf);
+
+    impl TempHub {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "nuke-desktop-test-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempHub {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn normalize_fixes_inverted_rect_and_leaves_arrow_alone() {
+        let mut rect = BoardItem::Rect {
+            id: "r1".into(),
+            x1: 200.0,
+            y1: 150.0,
+            x2: 50.0,
+            y2: 30.0,
+            color: "#9aa0a6".into(),
+            stroke_width: 1.6,
+            fill_alpha: 0.1,
+            label: String::new(),
+        };
+        rect.normalize();
+        assert_eq!(
+            rect,
+            BoardItem::Rect {
+                id: "r1".into(),
+                x1: 50.0,
+                y1: 30.0,
+                x2: 200.0,
+                y2: 150.0,
+                color: "#9aa0a6".into(),
+                stroke_width: 1.6,
+                fill_alpha: 0.1,
+                label: String::new(),
+            }
+        );
+
+        let mut arrow = BoardItem::Arrow {
+            id: "a1".into(),
+            x1: 200.0,
+            y1: 150.0,
+            x2: 50.0,
+            y2: 30.0,
+            color: "#9aa0a6".into(),
+            stroke_width: 2.2,
+        };
+        let orig_arrow = arrow.clone();
+        arrow.normalize();
+        assert_eq!(arrow, orig_arrow);
+    }
+
+    #[test]
+    fn load_board_normalizes_saved_inverted_rects() {
+        let hub = TempHub::new("load-norm");
+        let inverted = vec![BoardItem::Rect {
+            id: "r1".into(),
+            x1: 300.0,
+            y1: 400.0,
+            x2: 100.0,
+            y2: 200.0,
+            color: "#9aa0a6".into(),
+            stroke_width: 2.0,
+            fill_alpha: 0.1,
+            label: "box".into(),
+        }];
+        save_board_named_in(&hub.0, "Work", &inverted);
+        let loaded = load_board_named_in(&hub.0, "Work");
+        assert_eq!(loaded.len(), 1);
+        if let BoardItem::Rect { x1, y1, x2, y2, .. } = loaded[0] {
+            assert_eq!((x1, y1, x2, y2), (100.0, 200.0, 300.0, 400.0));
+        } else {
+            panic!("expected rect");
+        }
+    }
+
+    #[test]
+    fn corrupt_board_backup_not_json_and_legacy_corrupt_json_skipped() {
+        let hub = TempHub::new("corrupt");
+        ensure_hub_in(&hub.0);
+        let boards = boards_dir_in(&hub.0);
+        fs::write(boards.join("Broken.json"), "{not valid json").unwrap();
+        fs::write(boards.join("Old.corrupt-20260101-120000.json"), "{bad").unwrap();
+
+        let items = load_board_named_in(&hub.0, "Broken");
+        assert!(items.is_empty());
+
+        let entries: Vec<String> = fs::read_dir(&boards)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert!(entries.iter().any(|n| n.starts_with("Broken.corrupt-") && !n.ends_with(".json")));
+
+        let listed = list_boards_in(&hub.0);
+        assert_eq!(listed, vec!["Main".to_string(), "Broken".to_string()]);
+    }
+
+    #[test]
+    fn delete_board_moves_to_trash_with_timestamp_and_fails_safely() {
+        let hub = TempHub::new("delete");
+        let items = vec![BoardItem::Text {
+            id: "t1".into(),
+            x: 10.0,
+            y: 20.0,
+            text: "keep".into(),
+            color: "#9aa0a6".into(),
+            font_size: 15.0,
+        }];
+        save_board_named_in(&hub.0, "Scratch", &items);
+        assert!(list_boards_in(&hub.0).contains(&"Scratch".to_string()));
+
+        assert!(delete_board_in(&hub.0, "Main").is_err());
+        assert!(board_file_in(&hub.0).exists());
+
+        delete_board_in(&hub.0, "Scratch").unwrap();
+        assert!(!board_path_for_in(&hub.0, "Scratch").exists());
+        assert!(!list_boards_in(&hub.0).contains(&"Scratch".to_string()));
+
+        let trashed: Vec<PathBuf> = fs::read_dir(trash_dir_in(&hub.0))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(trashed.len(), 1);
+        let fname = trashed[0].file_name().unwrap().to_string_lossy();
+        assert!(fname.starts_with("Scratch-") && fname.ends_with(".json"));
+        let raw = fs::read_to_string(&trashed[0]).unwrap();
+        assert!(raw.contains("keep"));
+
+        // Simulate move failure: replace trash dir with a regular file
+        fs::remove_dir_all(trash_dir_in(&hub.0)).unwrap();
+        fs::write(trash_dir_in(&hub.0), "blocker").unwrap();
+        save_board_named_in(&hub.0, "KeepMe", &items);
+        assert!(delete_board_in(&hub.0, "KeepMe").is_err());
+        assert!(board_path_for_in(&hub.0, "KeepMe").exists());
+    }
 }

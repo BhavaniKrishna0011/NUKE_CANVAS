@@ -141,6 +141,165 @@ struct InlineEdit {
     multiline: bool,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PasteDetector {
+    v_pressed_seen: bool,
+    paste_handled_for_press: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PasteTrigger {
+    None,
+    Text(String),
+    SwallowedSystem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteTarget {
+    InternalItems,
+    SystemClipboard,
+}
+
+impl PasteDetector {
+    fn reset(&mut self) {
+        self.v_pressed_seen = false;
+        self.paste_handled_for_press = false;
+    }
+
+    fn process_events(&mut self, events: &[egui::Event], can_paste: bool) -> PasteTrigger {
+        let mut trigger = PasteTrigger::None;
+        for ev in events {
+            match ev {
+                egui::Event::Paste(text) => {
+                    self.paste_handled_for_press = true;
+                    self.v_pressed_seen = false;
+                    if can_paste {
+                        trigger = PasteTrigger::Text(text.clone());
+                    }
+                }
+                egui::Event::Key { key: Key::V, pressed: true, .. } => {
+                    self.v_pressed_seen = true;
+                    self.paste_handled_for_press = false;
+                }
+                egui::Event::Key { key: Key::V, pressed: false, .. } => {
+                    let swallowed = !self.v_pressed_seen && !self.paste_handled_for_press;
+                    self.v_pressed_seen = false;
+                    self.paste_handled_for_press = false;
+                    if swallowed && can_paste && matches!(trigger, PasteTrigger::None) {
+                        trigger = PasteTrigger::SwallowedSystem;
+                    }
+                }
+                egui::Event::WindowFocused(false) => {
+                    self.reset();
+                }
+                _ => {}
+            }
+        }
+        trigger
+    }
+}
+
+fn decide_paste_target(
+    trigger: &PasteTrigger,
+    clipboard_marker: Option<&str>,
+    has_internal_items: bool,
+) -> Option<PasteTarget> {
+    match trigger {
+        PasteTrigger::None => None,
+        PasteTrigger::Text(text) => {
+            if has_internal_items && clipboard_marker.is_some_and(|m| m == text) {
+                Some(PasteTarget::InternalItems)
+            } else {
+                Some(PasteTarget::SystemClipboard)
+            }
+        }
+        PasteTrigger::SwallowedSystem => Some(PasteTarget::SystemClipboard),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct InspectorUndo {
+    widget_id: egui::Id,
+    item_id: String,
+    snapshot: Vec<BoardItem>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct InspectorUndoTracker {
+    pending: Option<InspectorUndo>,
+}
+
+impl InspectorUndoTracker {
+    fn flush(&mut self, current_items: &[BoardItem]) -> Option<Vec<BoardItem>> {
+        let p = self.pending.take()?;
+        if current_items != p.snapshot.as_slice() {
+            Some(p.snapshot)
+        } else {
+            None
+        }
+    }
+
+    fn flush_if_stale(
+        &mut self,
+        active_item_id: Option<&str>,
+        current_items: &[BoardItem],
+    ) -> Option<Vec<BoardItem>> {
+        let stale = match &self.pending {
+            Some(p) => active_item_id != Some(p.item_id.as_str()),
+            None => false,
+        };
+        if stale {
+            self.flush(current_items)
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_widget(
+        &mut self,
+        widget_id: egui::Id,
+        item_id: &str,
+        active: bool,
+        ended: bool,
+        changed: bool,
+        pre_items: &[BoardItem],
+        post_items: &[BoardItem],
+    ) -> Vec<Vec<BoardItem>> {
+        let mut out = Vec::new();
+        if let Some(p) = &self.pending {
+            if p.widget_id != widget_id || p.item_id != item_id {
+                if active || changed {
+                    if let Some(snap) = self.flush(pre_items) {
+                        out.push(snap);
+                    }
+                } else {
+                    return out;
+                }
+            }
+        }
+
+        if let Some(p) = &self.pending {
+            if p.widget_id == widget_id && p.item_id == item_id && (ended || !active) {
+                let p = self.pending.take().unwrap();
+                if post_items != p.snapshot.as_slice() {
+                    out.push(p.snapshot);
+                }
+            }
+        } else if active && !ended {
+            self.pending = Some(InspectorUndo {
+                widget_id,
+                item_id: item_id.to_string(),
+                snapshot: pre_items.to_vec(),
+            });
+        } else if (changed || active) && post_items != pre_items {
+            out.push(pre_items.to_vec());
+        }
+
+        out
+    }
+}
+
 pub struct NukeApp {
     state: SystemState,
     scan_tx: Sender<()>,
@@ -175,8 +334,10 @@ pub struct NukeApp {
     textures: HashMap<String, TextureHandle>,
     snap_to_grid: bool,
     item_clipboard: Vec<BoardItem>,
-    prefer_item_paste: bool,
-    was_focused: bool,
+    clipboard_marker: Option<String>,
+    clipboard_seq: u64,
+    paste_detector: PasteDetector,
+    inspector_undo: InspectorUndoTracker,
     align_guides: Vec<(Pos2, Pos2)>,
 
     // Headless Claude launcher (/rc enabled by default)
@@ -263,8 +424,10 @@ impl NukeApp {
             textures: HashMap::new(),
             snap_to_grid: false,
             item_clipboard: Vec::new(),
-            prefer_item_paste: false,
-            was_focused: true,
+            clipboard_marker: None,
+            clipboard_seq: 0,
+            paste_detector: PasteDetector::default(),
+            inspector_undo: InspectorUndoTracker::default(),
             align_guides: Vec::new(),
             launcher: ClaudeLauncher {
                 open: false,
@@ -302,12 +465,33 @@ impl NukeApp {
         self.clipboard_note_toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
     }
 
+    fn push_undo_snapshot(&mut self, snapshot: Vec<BoardItem>) {
+        push_undo_capped(&mut self.undo_stack, &mut self.redo_stack, snapshot);
+    }
+
     fn push_undo(&mut self) {
-        self.undo_stack.push(self.items.clone());
-        if self.undo_stack.len() > 80 {
-            self.undo_stack.remove(0);
+        let snap = self.items.clone();
+        self.push_undo_snapshot(snap);
+    }
+
+    fn flush_inspector_undo(&mut self) {
+        if let Some(snap) = self.inspector_undo.flush(&self.items) {
+            self.push_undo_snapshot(snap);
         }
-        self.redo_stack.clear();
+    }
+
+    fn flush_inspector_undo_if_stale(&mut self) {
+        let active_id = if self.show_inspector && self.tab == Tab::Canvas {
+            match &self.selection {
+                Some(Selection::Item(id)) => Some(id.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(snap) = self.inspector_undo.flush_if_stale(active_id, &self.items) {
+            self.push_undo_snapshot(snap);
+        }
     }
 
     fn save_board(&self) {
@@ -329,6 +513,7 @@ impl NukeApp {
         self.items = board::load_board_named(name);
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.inspector_undo = InspectorUndoTracker::default();
         self.selected_items.clear();
         self.selection = None;
         self.textures.clear();
@@ -347,7 +532,7 @@ impl NukeApp {
         self.switch_board(&name);
     }
 
-    fn copy_selected_items(&mut self) {
+    fn copy_selected_items(&mut self, ctx: &egui::Context) {
         let ids: Vec<String> = if !self.selected_items.is_empty() {
             self.selected_items.iter().cloned().collect()
         } else if let Some(Selection::Item(id)) = &self.selection {
@@ -367,7 +552,10 @@ impl NukeApp {
         if !copied.is_empty() {
             let count = copied.len();
             self.item_clipboard = copied;
-            self.prefer_item_paste = true;
+            self.clipboard_seq += 1;
+            let marker = format!("nuke-item-clip:{}:{}", std::process::id(), self.clipboard_seq);
+            self.clipboard_marker = Some(marker.clone());
+            ctx.copy_text(marker);
             self.toast(format!("Copied {count} item{}", if count == 1 { "" } else { "s" }));
         }
     }
@@ -401,6 +589,7 @@ impl NukeApp {
     }
 
     fn undo(&mut self) {
+        self.flush_inspector_undo();
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.items.clone());
             self.items = prev;
@@ -410,8 +599,12 @@ impl NukeApp {
     }
 
     fn redo(&mut self) {
+        self.flush_inspector_undo();
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.items.clone());
+            if self.undo_stack.len() > 80 {
+                self.undo_stack.remove(0);
+            }
             self.items = next;
             self.save_board();
             self.toast("Redo");
@@ -675,7 +868,7 @@ impl NukeApp {
         )
     }
 
-    fn paste_from_clipboard(&mut self, canvas_rect: Rect) {
+    fn paste_from_clipboard(&mut self, canvas_rect: Rect, fallback_text: Option<&str>) {
         let origin = self
             .last_pointer_world
             .unwrap_or_else(|| self.screen_to_world(canvas_rect, canvas_rect.center()));
@@ -754,6 +947,7 @@ impl NukeApp {
                     .filter(|o| o.status.success())
                     .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             })
+            .or_else(|| fallback_text.map(|s| s.to_string()))
             .unwrap_or_default();
 
         if !text.trim().is_empty() {
@@ -824,20 +1018,14 @@ impl NukeApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
-        let focused = ctx.input(|i| i.focused);
-        if focused && !self.was_focused {
-            // User switched back from another app — assume Ctrl+V now targets the OS clipboard
-            self.prefer_item_paste = false;
-        }
-        self.was_focused = focused;
-
         let wants_kb = ctx.wants_keyboard_input() || self.inline_edit.is_some();
+        let can_paste = !wants_kb && self.tab == Tab::Canvas;
+        let events = ctx.input(|i| i.events.clone());
+        let paste_trigger = self.paste_detector.process_events(&events, can_paste);
         if wants_kb {
             return;
         }
         let mut do_copy = false;
-        let mut do_paste = false;
-        let mut paste_event_text: Option<String> = None;
         let mut do_undo = false;
         let mut do_redo = false;
         let mut do_delete = false;
@@ -846,24 +1034,8 @@ impl NukeApp {
 
         ctx.input(|i| {
             for ev in &i.events {
-                match ev {
-                    egui::Event::Copy => do_copy = true,
-                    egui::Event::Paste(t) => {
-                        do_paste = true;
-                        if !t.is_empty() {
-                            paste_event_text = Some(t.clone());
-                        }
-                    }
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
-                        if modifiers.ctrl || modifiers.command {
-                            if *key == Key::C && self.tab == Tab::Canvas {
-                                do_copy = true;
-                            } else if *key == Key::V && self.tab == Tab::Canvas {
-                                do_paste = true;
-                            }
-                        }
-                    }
-                    _ => {}
+                if matches!(ev, egui::Event::Copy) {
+                    do_copy = true;
                 }
             }
             if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Z) {
@@ -877,6 +1049,9 @@ impl NukeApp {
             if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Y) {
                 do_redo = true;
                 return;
+            }
+            if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::C) && self.tab == Tab::Canvas {
+                do_copy = true;
             }
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
                 do_delete = true;
@@ -909,35 +1084,26 @@ impl NukeApp {
             return;
         }
         if do_copy && self.tab == Tab::Canvas {
-            self.copy_selected_items();
+            self.copy_selected_items(ctx);
         }
-        if do_paste && self.tab == Tab::Canvas {
-            if self.prefer_item_paste && !self.item_clipboard.is_empty() {
-                self.paste_copied_items();
-            } else {
-                let before = self.items.len();
-                self.paste_from_clipboard(canvas_rect);
-                if self.items.len() == before {
-                    if let Some(txt) = paste_event_text {
-                        if !txt.trim().is_empty() {
-                            let origin = self
-                                .last_pointer_world
-                                .unwrap_or_else(|| self.screen_to_world(canvas_rect, canvas_rect.center()));
-                            self.push_undo();
-                            let id = board::new_id("note");
-                            self.items.push(BoardItem::Note {
-                                id: id.clone(),
-                                x: (origin.x - 110.0).round(),
-                                y: (origin.y - 36.0).round(),
-                                w: 240.0,
-                                text: txt.trim().to_string(),
-                                color: self.color_hex.clone(),
-                                font_size: 13.0,
-                            });
-                            self.selection = Some(Selection::Item(id));
-                            self.save_board();
-                            self.toast("Pasted note saved");
-                        }
+        if self.tab == Tab::Canvas {
+            if let Some(target) = decide_paste_target(
+                &paste_trigger,
+                self.clipboard_marker.as_deref(),
+                !self.item_clipboard.is_empty(),
+            ) {
+                match target {
+                    PasteTarget::InternalItems => {
+                        self.paste_copied_items();
+                    }
+                    PasteTarget::SystemClipboard => {
+                        self.item_clipboard.clear();
+                        self.clipboard_marker = None;
+                        let fallback = match &paste_trigger {
+                            PasteTrigger::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        };
+                        self.paste_from_clipboard(canvas_rect, fallback);
                     }
                 }
             }
@@ -1073,6 +1239,8 @@ impl NukeApp {
                                 if *just_opened {
                                     resp.request_focus();
                                     *just_opened = false;
+                                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                    self.renaming_board = None;
                                 } else if resp.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
                                     let old_n = old.clone();
                                     let new_n = draft.clone();
@@ -1083,8 +1251,6 @@ impl NukeApp {
                                         }
                                         self.boards = board::list_boards();
                                     }
-                                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                    self.renaming_board = None;
                                 }
                                 continue;
                             }
@@ -1118,10 +1284,17 @@ impl NukeApp {
                                 .clicked()
                             {
                                 if armed {
-                                    board::delete_board(&name);
-                                    self.confirm_del_board = None;
-                                    self.boards = board::list_boards();
-                                    self.switch_board_inner("Main", false);
+                                    match board::delete_board(&name) {
+                                        Ok(()) => {
+                                            self.confirm_del_board = None;
+                                            self.boards = board::list_boards();
+                                            self.switch_board_inner("Main", false);
+                                        }
+                                        Err(e) => {
+                                            self.confirm_del_board = None;
+                                            self.toast(format!("Delete failed: {e}"));
+                                        }
+                                    }
                                 } else {
                                     self.confirm_del_board = Some((name.clone(), Instant::now() + Duration::from_secs(4)));
                                 }
@@ -1160,15 +1333,22 @@ impl NukeApp {
     fn open_in_kitty(&mut self, pid: i32, cwd: &str, is_claude: bool) {
         // 1. If this process already lives inside a Kitty window in Hyprland, focus it directly
         if let Some(addr) = find_kitty_window_for_pid(pid) {
-            let _ = Command::new("hyprctl")
-                .args(["dispatch", "focuswindow", &format!("address:{addr}")])
+            let lua_arg = format!("hl.dsp.focus({{window=\"address:{addr}\"}})");
+            let lua_ok = Command::new("hyprctl")
+                .args(["dispatch", &lua_arg])
                 .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map(|mut c| thread::spawn(move || { let _ = c.wait(); }));
-            self.toast("Focused Kitty window");
-            return;
+                .output()
+                .is_ok_and(|o| is_hyprctl_ok(o.status.success(), &o.stdout));
+            let legacy_ok = lua_ok
+                || Command::new("hyprctl")
+                    .args(["dispatch", "focuswindow", &format!("address:{addr}")])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .is_ok_and(|o| is_hyprctl_ok(o.status.success(), &o.stdout));
+            if legacy_ok {
+                self.toast("Focused Kitty window");
+                return;
+            }
         }
 
         // 2. Otherwise open a new Kitty window in its CWD (attaching claude agents if headless Claude)
@@ -1499,6 +1679,7 @@ impl NukeApp {
     }
 
     fn draw_inspector(&mut self, ctx: &egui::Context) {
+        self.flush_inspector_undo_if_stale();
         if !self.show_inspector || self.tab != Tab::Canvas {
             return;
         }
@@ -1734,6 +1915,7 @@ impl NukeApp {
                         ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(1.5, Color32::WHITE));
                     }
                     if resp.clicked() {
+                        self.flush_inspector_undo();
                         self.push_undo();
                         self.items[idx].set_color(hex);
                         self.color_hex = hex.to_string();
@@ -1744,71 +1926,136 @@ impl NukeApp {
             ui.add_space(8.0);
         }
 
+        let pre_item = self.items[idx].clone();
+        let mut gestures: Vec<(egui::Response, bool)> = Vec::with_capacity(5);
+
         // Type-specific flexible properties
         match &mut self.items[idx] {
             BoardItem::Rect { x1, y1, x2, y2, stroke_width, fill_alpha, label, .. } => {
                 ui.label(egui::RichText::new("LABEL").size(10.0).color(DIM));
-                if ui.text_edit_singleline(label).changed() {
+                let r = ui.text_edit_singleline(label);
+                let c = r.changed();
+                if c {
                     changed = true;
                 }
+                gestures.push((r, c));
                 ui.add_space(6.0);
-                if ui.add(egui::Slider::new(stroke_width, 1.0..=8.0).text("Stroke")).changed() {
+                let r = ui.add(egui::Slider::new(stroke_width, 1.0..=8.0).text("Stroke"));
+                let c = r.changed();
+                if c {
                     changed = true;
                 }
-                if ui.add(egui::Slider::new(fill_alpha, 0.0..=0.6).text("Fill")).changed() {
+                gestures.push((r, c));
+                let r = ui.add(egui::Slider::new(fill_alpha, 0.0..=0.6).text("Fill"));
+                let c = r.changed();
+                if c {
                     changed = true;
                 }
+                gestures.push((r, c));
                 ui.add_space(6.0);
                 let mut w = (*x2 - *x1).abs();
                 let mut h = (*y2 - *y1).abs();
                 ui.horizontal(|ui| {
                     ui.label("W");
-                    if ui.add(egui::DragValue::new(&mut w).range(20.0..=2000.0)).changed() {
-                        *x2 = *x1 + w;
+                    let rw = ui.add(egui::DragValue::new(&mut w).range(20.0..=2000.0));
+                    let cw = rw.changed();
+                    if cw {
+                        apply_rect_size(x1, y1, x2, y2, Some(w), None);
                         changed = true;
                     }
+                    gestures.push((rw, cw));
                     ui.label("H");
-                    if ui.add(egui::DragValue::new(&mut h).range(20.0..=2000.0)).changed() {
-                        *y2 = *y1 + h;
+                    let rh = ui.add(egui::DragValue::new(&mut h).range(20.0..=2000.0));
+                    let ch = rh.changed();
+                    if ch {
+                        apply_rect_size(x1, y1, x2, y2, None, Some(h));
                         changed = true;
                     }
+                    gestures.push((rh, ch));
                 });
             }
             BoardItem::Arrow { stroke_width, .. } | BoardItem::Pen { stroke_width, .. } => {
-                if ui.add(egui::Slider::new(stroke_width, 1.0..=10.0).text("Stroke")).changed() {
+                let r = ui.add(egui::Slider::new(stroke_width, 1.0..=10.0).text("Stroke"));
+                let c = r.changed();
+                if c {
                     changed = true;
                 }
+                gestures.push((r, c));
             }
             BoardItem::Text { text, font_size, .. } => {
                 ui.label(egui::RichText::new("TEXT").size(10.0).color(DIM));
-                if ui.add(egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY)).changed() {
+                let r = ui.add(egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY));
+                let c = r.changed();
+                if c {
                     changed = true;
                 }
+                gestures.push((r, c));
                 ui.add_space(6.0);
-                if ui.add(egui::Slider::new(font_size, 10.0..=48.0).text("Size")).changed() {
+                let r = ui.add(egui::Slider::new(font_size, 10.0..=48.0).text("Size"));
+                let c = r.changed();
+                if c {
                     changed = true;
                 }
+                gestures.push((r, c));
             }
             BoardItem::Note { text, w, font_size, .. } => {
                 ui.label(egui::RichText::new("NOTE").size(10.0).color(DIM));
-                if ui.add(egui::TextEdit::multiline(text).desired_rows(5).desired_width(f32::INFINITY)).changed() {
+                let r = ui.add(egui::TextEdit::multiline(text).desired_rows(5).desired_width(f32::INFINITY));
+                let c = r.changed();
+                if c {
                     changed = true;
                 }
+                gestures.push((r, c));
                 ui.add_space(6.0);
-                if ui.add(egui::Slider::new(w, 120.0..=640.0).text("Width")).changed() {
+                let r = ui.add(egui::Slider::new(w, 120.0..=640.0).text("Width"));
+                let c = r.changed();
+                if c {
                     changed = true;
                 }
-                if ui.add(egui::Slider::new(font_size, 10.0..=28.0).text("Font")).changed() {
+                gestures.push((r, c));
+                let r = ui.add(egui::Slider::new(font_size, 10.0..=28.0).text("Font"));
+                let c = r.changed();
+                if c {
                     changed = true;
                 }
+                gestures.push((r, c));
             }
             BoardItem::Image { w, h, filename, .. } => {
                 kv_row(ui, "File", filename);
                 let ratio = (*h / (*w).max(1.0)).max(0.05);
-                if ui.add(egui::Slider::new(w, 60.0..=1400.0).text("Width")).changed() {
+                let r = ui.add(egui::Slider::new(w, 60.0..=1400.0).text("Width"));
+                let c = r.changed();
+                if c {
                     *h = (*w * ratio).round();
                     changed = true;
                 }
+                gestures.push((r, c));
+            }
+        }
+
+        if self.inspector_undo.pending.is_some()
+            || gestures.iter().any(|(r, c)| {
+                *c || r.dragged() || r.has_focus() || r.drag_started() || r.gained_focus() || r.drag_stopped() || r.lost_focus()
+            })
+        {
+            let mut pre_items = self.items.clone();
+            pre_items[idx] = pre_item;
+            let mut snaps_to_push = Vec::new();
+            for (r, c) in &gestures {
+                let active = r.dragged() || r.has_focus();
+                let ended = r.drag_stopped() || r.lost_focus();
+                snaps_to_push.extend(self.inspector_undo.on_widget(
+                    r.id,
+                    iid,
+                    active,
+                    ended,
+                    *c,
+                    &pre_items,
+                    &self.items,
+                ));
+            }
+            for snap in snaps_to_push {
+                self.push_undo_snapshot(snap);
             }
         }
 
@@ -1819,18 +2066,21 @@ impl NukeApp {
         // Layer / duplicate / delete actions
         ui.horizontal_wrapped(|ui| {
             if ui.button("Front").clicked() {
+                self.flush_inspector_undo();
                 self.push_undo();
                 let it = self.items.remove(idx);
                 self.items.push(it);
                 changed = true;
             }
             if ui.button("Back").clicked() {
+                self.flush_inspector_undo();
                 self.push_undo();
                 let it = self.items.remove(idx);
                 self.items.insert(0, it);
                 changed = true;
             }
             if ui.button("Duplicate").clicked() {
+                self.flush_inspector_undo();
                 self.push_undo();
                 let mut copy = self.items[idx].clone();
                 let nid = board::new_id("dup");
@@ -1844,6 +2094,7 @@ impl NukeApp {
                 .add(egui::Button::new(egui::RichText::new("Delete").color(N8N)))
                 .clicked()
             {
+                self.flush_inspector_undo();
                 self.push_undo();
                 self.items.remove(idx);
                 self.selection = None;
@@ -2152,10 +2403,14 @@ impl NukeApp {
                     if let Some(Selection::Item(sid)) = self.selection.clone() {
                         if let Some(item) = self.items.iter().find(|it| it.id() == sid) {
                             if let Some(hk) = self.hit_test_handle(wp, item) {
+                                let orig_snapshot = self.items.clone();
+                                if let Some(it) = self.items.iter_mut().find(|it| it.id() == sid) {
+                                    it.normalize();
+                                }
                                 self.drag = Some(DragMode::Handle {
                                     id: sid,
                                     handle: hk,
-                                    orig_snapshot: self.items.clone(),
+                                    orig_snapshot,
                                 });
                                 return;
                             }
@@ -2347,8 +2602,7 @@ impl NukeApp {
                 match drag {
                     DragMode::Items { orig_snapshot, start_world, last_world, .. } => {
                         if start_world.distance(last_world) > 1.5 {
-                            self.undo_stack.push(orig_snapshot);
-                            self.redo_stack.clear();
+                            self.push_undo_snapshot(orig_snapshot);
                             self.save_board();
                         }
                     }
@@ -2366,10 +2620,14 @@ impl NukeApp {
                             self.selection = last.map(Selection::Item);
                         }
                     }
-                    DragMode::Handle { orig_snapshot, .. } => {
-                        self.undo_stack.push(orig_snapshot);
-                        self.redo_stack.clear();
-                        self.save_board();
+                    DragMode::Handle { id, orig_snapshot, .. } => {
+                        if let Some(it) = self.items.iter_mut().find(|it| it.id() == id) {
+                            it.normalize();
+                        }
+                        if self.items != orig_snapshot {
+                            self.push_undo_snapshot(orig_snapshot);
+                            self.save_board();
+                        }
                     }
                     DragMode::DrawNew { id } => {
                         let tiny = self.items.iter().find(|it| it.id() == id).is_some_and(|it| match it {
@@ -2384,6 +2642,9 @@ impl NukeApp {
                             self.undo_stack.pop();
                             self.selection = None;
                         } else {
+                            if let Some(it) = self.items.iter_mut().find(|it| it.id() == id) {
+                                it.normalize();
+                            }
                             self.save_board();
                         }
                     }
@@ -2868,13 +3129,29 @@ impl NukeApp {
                 self.items.retain(|it| it.id() != edit.item_id);
                 self.undo_stack.pop();
                 self.selection = None;
-            } else if let Some(it) = self.items.iter_mut().find(|x| x.id() == edit.item_id) {
-                match it {
-                    BoardItem::Text { text, .. } | BoardItem::Note { text, .. } => *text = trimmed,
-                    BoardItem::Rect { label, .. } => *label = trimmed,
-                    _ => {}
+            } else {
+                let changed = self
+                    .items
+                    .iter()
+                    .find(|x| x.id() == edit.item_id)
+                    .is_some_and(|it| match it {
+                        BoardItem::Text { text, .. } | BoardItem::Note { text, .. } => *text != trimmed,
+                        BoardItem::Rect { label, .. } => *label != trimmed,
+                        _ => false,
+                    });
+                if changed {
+                    if !edit.is_new_text {
+                        self.push_undo();
+                    }
+                    if let Some(it) = self.items.iter_mut().find(|x| x.id() == edit.item_id) {
+                        match it {
+                            BoardItem::Text { text, .. } | BoardItem::Note { text, .. } => *text = trimmed,
+                            BoardItem::Rect { label, .. } => *label = trimmed,
+                            _ => {}
+                        }
+                    }
+                    self.save_board();
                 }
-                self.save_board();
             }
             self.tool = Tool::Select;
             return;
@@ -2965,8 +3242,9 @@ impl NukeApp {
                                 self.undo();
                             }
                             if ui.add(egui::Button::new(egui::RichText::new("Paste").monospace().size(10.5).color(MUTED)).frame(false)).on_hover_text("Paste clipboard image or text").clicked() {
-                                self.prefer_item_paste = false;
-                                self.paste_from_clipboard(rect);
+                                self.item_clipboard.clear();
+                                self.clipboard_marker = None;
+                                self.paste_from_clipboard(rect, None);
                             }
                             if ui.add_enabled(!self.items.is_empty(), egui::Button::new("🗑").frame(false)).on_hover_text("Clear board").clicked() {
                                 self.push_undo();
@@ -3033,7 +3311,7 @@ impl NukeApp {
                     .iter()
                     .filter(|p| {
                         match self.role_filter {
-                            1 => matches!(p.tag.as_str(), "claude" | "agy-subagent" | "agy-cli" | "agy-ide"),
+                            1 => is_killable_tag(&p.tag),
                             2 => p.cpu_pct > 0.5,
                             3 => p.mem_mb > 150.0,
                             _ => true,
@@ -3100,15 +3378,19 @@ impl NukeApp {
                             ui.label(egui::RichText::new(format!("{:.1}", p.cpu_pct)).monospace().size(11.5).color(if p.cpu_pct >= 10.0 { N8N } else { TEXT }));
                             ui.label(egui::RichText::new(format!("{:.1}M", p.mem_mb)).monospace().size(11.5));
                             ui.label(egui::RichText::new(&p.uptime).monospace().size(11.0).color(DIM));
-                            let armed = self
-                                .confirm_kill
-                                .is_some_and(|(kp, until)| kp == p.pid && Instant::now() < until);
-                            if armed {
-                                if ui.add(egui::Button::new(egui::RichText::new("Confirm").color(Color32::WHITE).size(10.5)).fill(N8N)).clicked() {
-                                    table_kill = Some((p.pid, false));
+                            if is_killable_tag(&p.tag) {
+                                let armed = self
+                                    .confirm_kill
+                                    .is_some_and(|(kp, until)| kp == p.pid && Instant::now() < until);
+                                if armed {
+                                    if ui.add(egui::Button::new(egui::RichText::new("Confirm").color(Color32::WHITE).size(10.5)).fill(N8N)).clicked() {
+                                        table_kill = Some((p.pid, false));
+                                    }
+                                } else if ui.add(egui::Button::new(egui::RichText::new("Kill").color(N8N).size(10.5)).frame(false)).clicked() {
+                                    self.confirm_kill = Some((p.pid, Instant::now() + Duration::from_secs(5)));
                                 }
-                            } else if ui.add(egui::Button::new(egui::RichText::new("Kill").color(N8N).size(10.5)).frame(false)).clicked() {
-                                self.confirm_kill = Some((p.pid, Instant::now() + Duration::from_secs(5)));
+                            } else {
+                                ui.label("");
                             }
                             ui.label(egui::RichText::new(ellipsize(&p.cmd, 90)).monospace().size(11.0).color(MUTED));
                             ui.end_row();
@@ -3130,9 +3412,14 @@ impl eframe::App for NukeApp {
         if self.refresh_secs > 0 && self.last_refresh.elapsed() >= Duration::from_secs(self.refresh_secs) {
             self.refresh();
         }
-        if focused {
-            let has_pulse = self.graph_edges.iter().any(|e| e.animated);
-            ctx.request_repaint_after(Duration::from_millis(if has_pulse { 33 } else { 1000 }));
+        let has_pulse = self.graph_edges.iter().any(|e| e.animated);
+        if let Some(delay) = next_repaint_delay(focused, has_pulse, self.refresh_secs, self.last_refresh.elapsed()) {
+            ctx.request_repaint_after(delay);
+        }
+
+        if self.tab != Tab::Canvas {
+            let events = ctx.input(|i| i.events.clone());
+            self.paste_detector.process_events(&events, false);
         }
 
         self.draw_topbar(ctx);
@@ -3379,6 +3666,70 @@ fn ellipsize(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn is_hyprctl_ok(success: bool, stdout: &[u8]) -> bool {
+    success && String::from_utf8_lossy(stdout).trim() == "ok"
+}
+
+fn next_repaint_delay(
+    focused: bool,
+    has_pulse: bool,
+    refresh_secs: u64,
+    elapsed: Duration,
+) -> Option<Duration> {
+    if focused {
+        let base = Duration::from_millis(if has_pulse { 33 } else { 1000 });
+        if refresh_secs > 0 {
+            let until_refresh = Duration::from_secs(refresh_secs).saturating_sub(elapsed);
+            Some(base.min(until_refresh.max(Duration::from_millis(33))))
+        } else {
+            Some(base)
+        }
+    } else if refresh_secs > 0 {
+        let until_refresh = Duration::from_secs(refresh_secs).saturating_sub(elapsed);
+        Some(until_refresh.max(Duration::from_millis(50)))
+    } else {
+        None
+    }
+}
+
+fn is_killable_tag(tag: &str) -> bool {
+    matches!(tag, "claude" | "agy-subagent" | "agy-cli" | "agy-ide")
+}
+
+fn push_undo_capped(
+    undo_stack: &mut Vec<Vec<BoardItem>>,
+    redo_stack: &mut Vec<Vec<BoardItem>>,
+    snapshot: Vec<BoardItem>,
+) {
+    undo_stack.push(snapshot);
+    if undo_stack.len() > 80 {
+        undo_stack.remove(0);
+    }
+    redo_stack.clear();
+}
+
+fn apply_rect_size(
+    x1: &mut f32,
+    y1: &mut f32,
+    x2: &mut f32,
+    y2: &mut f32,
+    new_w: Option<f32>,
+    new_h: Option<f32>,
+) {
+    if *x1 > *x2 {
+        std::mem::swap(x1, x2);
+    }
+    if *y1 > *y2 {
+        std::mem::swap(y1, y2);
+    }
+    if let Some(w) = new_w {
+        *x2 = *x1 + w;
+    }
+    if let Some(h) = new_h {
+        *y2 = *y1 + h;
+    }
+}
+
 fn apply_n8n_theme(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.window_fill = BG_BAR;
@@ -3391,4 +3742,247 @@ fn apply_n8n_theme(ctx: &egui::Context) {
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(0xff, 0x6d, 0x5a, 70);
     v.selection.stroke = Stroke::new(1.0, N8N);
     ctx.set_visuals(v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers};
+
+    fn key_ev(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn make_rect(id: &str, x1: f32, y1: f32, x2: f32, y2: f32, label: &str) -> BoardItem {
+        BoardItem::Rect {
+            id: id.into(),
+            x1,
+            y1,
+            x2,
+            y2,
+            color: "#9aa0a6".into(),
+            stroke_width: 1.6,
+            fill_alpha: 0.1,
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn paste_detector_normal_v_does_not_trigger() {
+        let mut pd = PasteDetector::default();
+        // Same frame press + release
+        let res = pd.process_events(
+            &[
+                key_ev(Key::V, true, Modifiers::NONE),
+                key_ev(Key::V, false, Modifiers::NONE),
+            ],
+            true,
+        );
+        assert_eq!(res, PasteTrigger::None);
+
+        // Multi-frame press + release
+        assert_eq!(
+            pd.process_events(&[key_ev(Key::V, true, Modifiers::NONE)], true),
+            PasteTrigger::None
+        );
+        assert_eq!(
+            pd.process_events(&[key_ev(Key::V, false, Modifiers::NONE)], true),
+            PasteTrigger::None
+        );
+    }
+
+    #[test]
+    fn paste_detector_text_paste_does_not_double_paste_same_or_next_frame() {
+        let mut pd = PasteDetector::default();
+        // Same frame Paste + V release
+        let res = pd.process_events(
+            &[
+                Event::Paste("hello".into()),
+                key_ev(Key::V, false, Modifiers::CTRL),
+            ],
+            true,
+        );
+        assert_eq!(res, PasteTrigger::Text("hello".into()));
+
+        // Separate frames: Paste in frame 1, Ctrl released then V released in frame 2
+        assert_eq!(
+            pd.process_events(&[Event::Paste("world".into())], true),
+            PasteTrigger::Text("world".into())
+        );
+        assert_eq!(
+            pd.process_events(&[key_ev(Key::V, false, Modifiers::NONE)], true),
+            PasteTrigger::None
+        );
+    }
+
+    #[test]
+    fn paste_detector_swallowed_image_paste_triggers_even_if_ctrl_released_first() {
+        let mut pd = PasteDetector::default();
+        // Swallowed Ctrl+V press (nothing emitted on frame 1), then Ctrl released, then V released
+        assert_eq!(pd.process_events(&[], true), PasteTrigger::None);
+        assert_eq!(
+            pd.process_events(&[key_ev(Key::V, false, Modifiers::NONE)], true),
+            PasteTrigger::SwallowedSystem
+        );
+        // Subsequent swallowed Ctrl+V works again
+        assert_eq!(
+            pd.process_events(&[key_ev(Key::V, false, Modifiers::CTRL)], true),
+            PasteTrigger::SwallowedSystem
+        );
+    }
+
+    #[test]
+    fn paste_detector_respects_focus_and_canvas_tab() {
+        let mut pd = PasteDetector::default();
+        // While focused in text field / outside canvas tab: never fires
+        assert_eq!(
+            pd.process_events(&[Event::Paste("abc".into())], false),
+            PasteTrigger::None
+        );
+        // Releasing V after focus returns must NOT double-fire
+        assert_eq!(
+            pd.process_events(&[key_ev(Key::V, false, Modifiers::NONE)], true),
+            PasteTrigger::None
+        );
+
+        // Swallowed release while can_paste == false does not fire
+        assert_eq!(
+            pd.process_events(&[key_ev(Key::V, false, Modifiers::NONE)], false),
+            PasteTrigger::None
+        );
+    }
+
+    #[test]
+    fn clipboard_marker_routing_decisions() {
+        let marker = Some("nuke-item-clip:123:1");
+        assert_eq!(
+            decide_paste_target(&PasteTrigger::None, marker, true),
+            None
+        );
+        assert_eq!(
+            decide_paste_target(&PasteTrigger::Text("nuke-item-clip:123:1".into()), marker, true),
+            Some(PasteTarget::InternalItems)
+        );
+        assert_eq!(
+            decide_paste_target(&PasteTrigger::Text("other text".into()), marker, true),
+            Some(PasteTarget::SystemClipboard)
+        );
+        assert_eq!(
+            decide_paste_target(&PasteTrigger::SwallowedSystem, marker, true),
+            Some(PasteTarget::SystemClipboard)
+        );
+        assert_eq!(
+            decide_paste_target(&PasteTrigger::Text("nuke-item-clip:123:1".into()), marker, false),
+            Some(PasteTarget::SystemClipboard)
+        );
+    }
+
+    #[test]
+    fn hyprctl_ok_requires_success_and_trimmed_ok() {
+        assert!(is_hyprctl_ok(true, b"ok\n"));
+        assert!(is_hyprctl_ok(true, b"  ok \r\n"));
+        assert!(!is_hyprctl_ok(false, b"ok\n"));
+        assert!(!is_hyprctl_ok(true, b"Window not found\n"));
+        assert!(!is_hyprctl_ok(true, b""));
+    }
+
+    #[test]
+    fn repaint_delay_honours_unfocused_refresh_and_avoids_spin() {
+        assert_eq!(
+            next_repaint_delay(true, true, 5, Duration::from_secs(0)),
+            Some(Duration::from_millis(33))
+        );
+        assert_eq!(
+            next_repaint_delay(true, false, 5, Duration::from_secs(0)),
+            Some(Duration::from_millis(1000))
+        );
+        assert_eq!(
+            next_repaint_delay(false, true, 5, Duration::from_secs(1)),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            next_repaint_delay(false, false, 5, Duration::from_secs(10)),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            next_repaint_delay(false, true, 0, Duration::from_secs(0)),
+            None
+        );
+        assert_eq!(
+            next_repaint_delay(true, false, 0, Duration::from_secs(0)),
+            Some(Duration::from_millis(1000))
+        );
+    }
+
+    #[test]
+    fn rect_size_normalizes_inverted_rect_without_shifting() {
+        let (mut x1, mut y1, mut x2, mut y2) = (200.0, 180.0, 100.0, 80.0);
+        apply_rect_size(&mut x1, &mut y1, &mut x2, &mut y2, Some(150.0), None);
+        assert_eq!((x1, y1, x2, y2), (100.0, 80.0, 250.0, 180.0));
+        apply_rect_size(&mut x1, &mut y1, &mut x2, &mut y2, None, Some(120.0));
+        assert_eq!((x1, y1, x2, y2), (100.0, 80.0, 250.0, 200.0));
+    }
+
+    #[test]
+    fn inspector_undo_tracker_pushes_one_per_gesture_and_none_if_unchanged() {
+        let mut tracker = InspectorUndoTracker::default();
+        let wid = egui::Id::new("label");
+        let s0 = vec![make_rect("r1", 0.0, 0.0, 100.0, 100.0, "")];
+        let s1 = vec![make_rect("r1", 0.0, 0.0, 100.0, 100.0, "a")];
+        let s2 = vec![make_rect("r1", 0.0, 0.0, 100.0, 100.0, "ab")];
+
+        // Focus gained, no change yet
+        assert!(tracker.on_widget(wid, "r1", true, false, false, &s0, &s0).is_empty());
+        // Two keystrokes while active: still nothing pushed yet
+        assert!(tracker.on_widget(wid, "r1", true, false, true, &s0, &s1).is_empty());
+        assert!(tracker.on_widget(wid, "r1", true, false, true, &s1, &s2).is_empty());
+        // Focus lost: pushes exactly one snapshot (s0)
+        let pushed = tracker.on_widget(wid, "r1", false, true, false, &s2, &s2);
+        assert_eq!(pushed, vec![s0.clone()]);
+
+        // Focus gained, typed "a", backspaced to "", then lost focus: pushes nothing
+        assert!(tracker.on_widget(wid, "r1", true, false, false, &s0, &s0).is_empty());
+        assert!(tracker.on_widget(wid, "r1", true, false, true, &s0, &s1).is_empty());
+        assert!(tracker.on_widget(wid, "r1", true, false, true, &s1, &s0).is_empty());
+        assert!(tracker.on_widget(wid, "r1", false, true, false, &s0, &s0).is_empty());
+
+        // Selection changes mid-gesture: stale flush commits once
+        assert!(tracker.on_widget(wid, "r1", true, false, true, &s0, &s1).is_empty());
+        assert_eq!(tracker.flush_if_stale(None, &s1), Some(s0));
+        assert_eq!(tracker.flush_if_stale(None, &s1), None);
+    }
+
+    #[test]
+    fn killable_tag_matches_only_claude_and_agy_roles() {
+        assert!(is_killable_tag("claude"));
+        assert!(is_killable_tag("agy-subagent"));
+        assert!(is_killable_tag("agy-cli"));
+        assert!(is_killable_tag("agy-ide"));
+        assert!(!is_killable_tag("node"));
+        assert!(!is_killable_tag("kitty"));
+        assert!(!is_killable_tag("other"));
+    }
+
+    #[test]
+    fn push_undo_capped_enforces_80_limit_and_clears_redo() {
+        let mut undo = Vec::new();
+        let mut redo = vec![vec![make_rect("old", 0.0, 0.0, 10.0, 10.0, "redo")]];
+        for i in 0..85 {
+            push_undo_capped(
+                &mut undo,
+                &mut redo,
+                vec![make_rect(&format!("r{i}"), 0.0, 0.0, 10.0, 10.0, "")],
+            );
+            assert!(redo.is_empty());
+        }
+        assert_eq!(undo.len(), 80);
+        assert_eq!(undo[0][0].id(), "r5");
+        assert_eq!(undo[79][0].id(), "r84");
+    }
 }
