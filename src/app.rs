@@ -2352,6 +2352,10 @@ impl NukeApp {
             {
                 let rect = ui.max_rect();
                 self.last_canvas_rect = rect;
+                if !self.initialized_fit && self.has_completed_initial_scan {
+                    self.initialized_fit = true;
+                    self.fit_view(rect);
+                }
                 if self.has_completed_initial_scan {
                     self.place_cards(rect.width().max(960.0));
                     // Only at startup: a card arriving later must not move the view.
@@ -2362,10 +2366,6 @@ impl NukeApp {
                             self.keep_cards_readable();
                         }
                     }
-                }
-                if !self.initialized_fit && self.has_completed_initial_scan {
-                    self.initialized_fit = true;
-                    self.fit_view(rect);
                 }
                 if let Some(nid) = self.pending_center_node.take() {
                     self.center_on_node(rect, &nid);
