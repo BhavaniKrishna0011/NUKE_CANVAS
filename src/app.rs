@@ -3,6 +3,7 @@ mod board_pane;
 mod chat_view;
 mod room_view;
 mod icons;
+mod launch;
 mod sidebar;
 mod toolbar;
 
@@ -125,6 +126,8 @@ struct ClaudeLauncher {
     prompt: String,
     remote_control: bool,
     background: bool,
+    /// Start in tmux with the `nuke` channel so messages can be sent from here.
+    live: bool,
     status: String,
 }
 
@@ -359,6 +362,8 @@ pub struct NukeApp {
     followed: Vec<std::path::PathBuf>,
     /// Board lines show messages between agents instead of process ownership.
     message_lines: bool,
+    /// What the last live launch has to say.
+    launch_rx: Option<Receiver<String>>,
 
     // Canvas camera
     pan: Vec2,
@@ -495,6 +500,7 @@ impl NukeApp {
             relays: HashMap::new(),
             followed: Vec::new(),
             message_lines: false,
+            launch_rx: None,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
             initialized_fit: false,
@@ -522,6 +528,7 @@ impl NukeApp {
                 prompt: String::new(),
                 remote_control: true,
                 background: true,
+                live: true,
                 status: String::new(),
             },
             history_open: false,
@@ -1431,8 +1438,14 @@ impl NukeApp {
     }
 
     fn open_in_kitty(&mut self, pid: i32, cwd: &str, is_claude: bool) {
+        // A live session is in NUKE's tmux: the window to look for belongs to its client.
+        let tmux = launch::session_of(launch::SOCKET, pid);
+        let window_pid = match &tmux {
+            Some((_, client)) => *client,
+            None => Some(pid),
+        };
         // 1. If this process already lives inside a Kitty window in Hyprland, focus it directly
-        if let Some(addr) = find_kitty_window_for_pid(pid) {
+        if let Some(addr) = window_pid.and_then(find_kitty_window_for_pid) {
             let lua_arg = format!("hl.dsp.focus({{window=\"address:{addr}\"}})");
             let lua_ok = Command::new("hyprctl")
                 .args(["dispatch", &lua_arg])
@@ -1459,7 +1472,9 @@ impl NukeApp {
         };
         let mut cmd = Command::new("kitty");
         cmd.args(["--directory", dir]);
-        if is_claude {
+        if let Some((session, _)) = &tmux {
+            cmd.args(["-e", "tmux", "-L", launch::SOCKET, "attach", "-t", session]);
+        } else if is_claude {
             let claude_bin = find_claude_bin();
             let job_id = self
                 .state
@@ -1588,6 +1603,43 @@ impl NukeApp {
         }
     }
 
+    /// Starts a live session off the UI thread; `poll_launch` reports how it went.
+    fn launch_live(&mut self, ctx: &egui::Context) {
+        let cwd = match self.launcher.cwd.trim() {
+            "" => std::env::current_dir().unwrap_or_else(|_| "/".into()),
+            dir => dir.into(),
+        };
+        if !cwd.is_dir() {
+            self.launcher.status = "That directory does not exist.".into();
+            return;
+        }
+        let args = launch::claude_args(
+            self.launcher.remote_control,
+            self.launcher.name.trim(),
+            self.launcher.prompt.trim(),
+        );
+        let (tx, rx) = mpsc::channel();
+        self.launch_rx = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let session = board::new_id("nuke");
+            let said = launch::start(launch::SOCKET, &session, &cwd, &find_claude_bin(), &args);
+            let _ = tx.send(said.unwrap_or_else(|e| e));
+            ctx.request_repaint();
+        });
+        self.launcher.prompt.clear();
+        self.launcher.open = false;
+        self.toast("Starting a live session…");
+    }
+
+    fn poll_launch(&mut self) {
+        if let Some(said) = self.launch_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.launch_rx = None;
+            self.toast(said);
+            self.refresh();
+        }
+    }
+
     fn draw_claude_launcher(&mut self, ctx: &egui::Context) {
         if !self.launcher.open {
             return;
@@ -1614,8 +1666,13 @@ impl NukeApp {
 
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.launcher.remote_control, "Remote Control (/rc)");
-                    ui.checkbox(&mut self.launcher.background, "Background (--bg)");
+                    let background = egui::Checkbox::new(&mut self.launcher.background, "Background (--bg)");
+                    ui.add_enabled(!self.launcher.live, background)
+                        .on_disabled_hover_text("Background sessions cannot receive messages");
                 });
+                ui.checkbox(&mut self.launcher.live, "Live chat from NUKE").on_hover_text(
+                    "Runs in tmux without a window. NUKE confirms Claude Code's development-channel warning for you.",
+                );
                 ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
@@ -1630,7 +1687,9 @@ impl NukeApp {
 
         self.launcher.open = open;
 
-        if should_launch {
+        if should_launch && self.launcher.live {
+            self.launch_live(ctx);
+        } else if should_launch {
             let claude_bin = find_claude_bin();
             let mut cmd = Command::new(&claude_bin);
             if !self.launcher.cwd.trim().is_empty() {
@@ -3484,6 +3543,7 @@ impl eframe::App for NukeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
         self.poll_board();
+        self.poll_launch();
         self.sync_chat();
         let focused = ctx.input(|i| i.focused);
         if self.refresh_secs > 0 && self.last_refresh.elapsed() >= Duration::from_secs(self.refresh_secs) {
@@ -4465,6 +4525,7 @@ mod tests {
             relays: HashMap::new(),
             followed: Vec::new(),
             message_lines: false,
+            launch_rx: None,
             chat_truncated: false,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
@@ -4493,6 +4554,7 @@ mod tests {
                 prompt: String::new(),
                 remote_control: true,
                 background: true,
+                live: true,
                 status: String::new(),
             },
             history_open: false,

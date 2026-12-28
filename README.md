@@ -24,7 +24,7 @@ Claude Code asks you to confirm this once at start-up. Limits:
 - Delivery is not acknowledged. NUKE counts a message delivered only once the transcript shows it.
 - **It does not work under `--bg`**: the server starts, but Claude Code 2.1.358 drops the messages. Use an interactive terminal.
 - Every other session is read-only, with **Open in Terminal**.
-- `+ Claude` does not enable the channel yet; start live sessions with the command above.
+- `+ Claude` with **Live chat from NUKE** ticked (the default) does this for you: it runs Claude in a detached tmux session (needs `tmux`; `tmux -L nuke ls` lists them) and **presses Enter on that warning itself**, only when the screen shows it for `server:nuke` alone. Any other question is left for you, through **Open in Terminal**. Unticked, it launches with `--bg` as before.
 
 ### Good to know
 - `NUKE_HUB_DIR` points the app and `nuke-mcp` at another hub folder, for trying things out.
