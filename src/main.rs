@@ -1,6 +1,7 @@
 mod app;
 mod board;
 mod proc_scan;
+mod theme;
 
 use app::NukeApp;
 

@@ -13,28 +13,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-// n8n dark palette
-const BG_CANVAS: Color32 = Color32::from_rgb(0x1f, 0x20, 0x22);
-const DOT_COLOR: Color32 = Color32::from_rgb(0x36, 0x38, 0x3b);
-const BG_BAR: Color32 = Color32::from_rgb(0x26, 0x27, 0x2a);
-const BG_NODE: Color32 = Color32::from_rgb(0x2e, 0x30, 0x33);
-const BG_INPUT: Color32 = Color32::from_rgb(0x1d, 0x1e, 0x20);
-const BORDER: Color32 = Color32::from_rgb(0x3d, 0x3f, 0x44);
-const BORDER_STRONG: Color32 = Color32::from_rgb(0x56, 0x59, 0x60);
-const TEXT: Color32 = Color32::from_rgb(0xec, 0xee, 0xf0);
-const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa0, 0xa6);
-const DIM: Color32 = Color32::from_rgb(0x6f, 0x74, 0x7b);
-const N8N: Color32 = Color32::from_rgb(0xff, 0x6d, 0x5a);
-const CLAUDE: Color32 = Color32::from_rgb(0xe5, 0x93, 0x3c);
-const AGY: Color32 = Color32::from_rgb(0x4b, 0xa3, 0xe3);
-const CLI: Color32 = Color32::from_rgb(0x40, 0xb8, 0x83);
-const IDE: Color32 = Color32::from_rgb(0x9b, 0x87, 0xf5);
-const OK: Color32 = Color32::from_rgb(0x3d, 0xbb, 0x7d);
-const AMBER: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
-const WARN_RED: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
-const GRAY_DOT: Color32 = Color32::from_rgb(0x78, 0x7d, 0x85);
-
-const PALETTE: [&str; 5] = ["#9aa0a6", "#ff6d5a", "#e5933c", "#4ba3e3", "#40b883"];
+use crate::theme::{
+    self, ACCENT, BG_BOARD, BG_SIDEBAR, BORDER, EDGE, LINK, OK, ON_ACCENT, SURFACE,
+    SURFACE_RAISED, TEXT, TEXT_2, TEXT_3, WAIT,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -391,7 +373,7 @@ pub struct NukeApp {
 
 impl NukeApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_n8n_theme(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx);
         let (req_tx, req_rx) = mpsc::channel::<()>();
         let (res_tx, res_rx) = mpsc::channel::<SystemState>();
         let ctx_bg = cc.egui_ctx.clone();
@@ -428,7 +410,7 @@ impl NukeApp {
             refresh_secs: 5,
             tab: Tab::Canvas,
             tool: Tool::Select,
-            color_hex: PALETTE[0].to_string(),
+            color_hex: theme::SWATCHES[0].to_string(),
             stroke_width: 2.0,
             show_inspector: true,
             pan: Vec2::new(80.0, 80.0),
@@ -690,7 +672,7 @@ impl NukeApp {
             foot: format!("{:.1}/{:.1}G RAM", s.memory.used_gb, s.memory.total_gb),
             foot_is_running: false,
             badge: "HOST",
-            accent: MUTED,
+            accent: TEXT_2,
             has_in: false,
             has_out: true,
             parent_id: None,
@@ -722,7 +704,7 @@ impl NukeApp {
                 foot,
                 foot_is_running,
                 badge: "C",
-                accent: CLAUDE,
+                accent: ACCENT,
                 has_in: true,
                 has_out: true,
                 parent_id: None,
@@ -732,7 +714,7 @@ impl NukeApp {
             edges.push(FlowEdge {
                 from: "root".to_string(),
                 to: cid.clone(),
-                color: Color32::from_rgb(0x60, 0x64, 0x6b),
+                color: EDGE,
                 dashed: false,
                 animated: false,
                 label: "",
@@ -763,7 +745,7 @@ impl NukeApp {
                     foot,
                     foot_is_running,
                     badge: "A",
-                    accent: AGY,
+                    accent: LINK,
                     has_in: true,
                     has_out: false,
                     parent_id: Some(cid.clone()),
@@ -773,7 +755,7 @@ impl NukeApp {
                 edges.push(FlowEdge {
                     from: cid.clone(),
                     to: aid,
-                    color: AGY,
+                    color: LINK,
                     dashed: false,
                     animated: true,
                     label: "subagent",
@@ -800,7 +782,7 @@ impl NukeApp {
                     foot: String::new(),
                     foot_is_running: false,
                     badge: "MCP",
-                    accent: MUTED,
+                    accent: TEXT_2,
                     has_in: true,
                     has_out: false,
                     parent_id: Some(cid.clone()),
@@ -810,7 +792,7 @@ impl NukeApp {
                 edges.push(FlowEdge {
                     from: cid,
                     to: gid,
-                    color: Color32::from_rgb(0x4b, 0x4f, 0x56),
+                    color: EDGE,
                     dashed: true,
                     animated: false,
                     label: "",
@@ -842,7 +824,7 @@ impl NukeApp {
                 foot,
                 foot_is_running,
                 badge: if is_ide { "IDE" } else { ">_" },
-                accent: if is_ide { IDE } else { CLI },
+                accent: if is_ide { TEXT_2 } else { TEXT_2 },
                 has_in: true,
                 has_out: false,
                 parent_id: None,
@@ -852,7 +834,7 @@ impl NukeApp {
             edges.push(FlowEdge {
                 from: "root".to_string(),
                 to: oid,
-                color: Color32::from_rgb(0x4b, 0x4f, 0x56),
+                color: EDGE,
                 dashed: true,
                 animated: false,
                 label: if is_ide { "ide" } else { "cli" },
@@ -1312,7 +1294,7 @@ impl NukeApp {
         }
         egui::TopBottomPanel::top("board_tabs")
             .exact_height(30.0)
-            .frame(egui::Frame::none().fill(Color32::from_rgb(0x21, 0x22, 0x25)).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12.0, 0.0)))
+            .frame(egui::Frame::none().fill(BG_SIDEBAR).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12.0, 0.0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -1344,12 +1326,12 @@ impl NukeApp {
 
                         let btn = egui::Button::new(
                             egui::RichText::new(&name)
-                                .size(11.5)
-                                .color(if is_active { TEXT } else { MUTED }),
+                                .size(12.0)
+                                .color(if is_active { TEXT } else { TEXT_2 }),
                         )
-                        .fill(if is_active { BG_NODE } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0_f32, if is_active { BORDER_STRONG } else { Color32::TRANSPARENT }))
-                        .rounding(Rounding::same(4.0));
+                        .fill(if is_active { SURFACE_RAISED } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0_f32, if is_active { EDGE } else { Color32::TRANSPARENT }))
+                        .rounding(Rounding::same(8.0));
                         let resp = ui.add(btn);
                         if resp.clicked() {
                             self.switch_board(&name);
@@ -1363,9 +1345,9 @@ impl NukeApp {
                                 .as_ref()
                                 .is_some_and(|(bn, until)| bn == &name && Instant::now() < *until);
                             let lbl = if armed { "delete?" } else { "×" };
-                            let col = if armed { N8N } else { DIM };
+                            let col = if armed { ACCENT } else { TEXT_3 };
                             if ui
-                                .add(egui::Button::new(egui::RichText::new(lbl).size(11.0).color(col)).frame(false))
+                                .add(egui::Button::new(egui::RichText::new(lbl).size(12.0).color(col)).frame(false))
                                 .on_hover_text(if armed { "Click again to delete board" } else { "Delete board" })
                                 .clicked()
                             {
@@ -1388,7 +1370,7 @@ impl NukeApp {
                         }
                     }
 
-                    if ui.add(egui::Button::new(egui::RichText::new("+").size(13.0).color(MUTED)).frame(false)).on_hover_text("New board").clicked() {
+                    if ui.add(egui::Button::new(egui::RichText::new("+").size(13.0).color(TEXT_2)).frame(false)).on_hover_text("New board").clicked() {
                         self.create_new_board();
                     }
                 });
@@ -1533,7 +1515,7 @@ impl NukeApp {
                             continue;
                         }
                         egui::Frame::none()
-                            .fill(BG_INPUT)
+                            .fill(SURFACE)
                             .stroke(Stroke::new(1.0_f32, BORDER))
                             .rounding(Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 7.0))
@@ -1542,16 +1524,16 @@ impl NukeApp {
                                     ui.vertical(|ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(egui::RichText::new(&s.title).strong().size(12.5).color(TEXT));
-                                            ui.label(egui::RichText::new(&s.project).monospace().size(10.5).color(CLAUDE));
-                                            ui.label(egui::RichText::new(&s.ago).monospace().size(10.0).color(DIM));
+                                            ui.label(egui::RichText::new(&s.project).monospace().size(12.0).color(ACCENT));
+                                            ui.label(egui::RichText::new(&s.ago).monospace().size(12.0).color(TEXT_3));
                                         });
                                         if !s.last_prompt.is_empty() {
-                                            ui.label(egui::RichText::new(&s.last_prompt).size(11.0).color(MUTED));
+                                            ui.label(egui::RichText::new(&s.last_prompt).size(12.0).color(TEXT_2));
                                         }
                                     });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui
-                                            .add(egui::Button::new(egui::RichText::new("Open").color(Color32::WHITE).size(11.0)).fill(CLAUDE))
+                                            .add(egui::Button::new(egui::RichText::new("Open").color(ON_ACCENT).size(12.0)).fill(ACCENT))
                                             .on_hover_text("Resume in Kitty")
                                             .clicked()
                                         {
@@ -1586,15 +1568,15 @@ impl NukeApp {
             .resizable(false)
             .default_width(380.0)
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("DIRECTORY").size(10.0).color(DIM));
+                ui.label(egui::RichText::new("DIRECTORY").size(12.0).color(TEXT_3));
                 ui.add(egui::TextEdit::singleline(&mut self.launcher.cwd).desired_width(f32::INFINITY));
                 ui.add_space(6.0);
 
-                ui.label(egui::RichText::new("SESSION NAME (OPTIONAL)").size(10.0).color(DIM));
+                ui.label(egui::RichText::new("SESSION NAME (OPTIONAL)").size(12.0).color(TEXT_3));
                 ui.add(egui::TextEdit::singleline(&mut self.launcher.name).hint_text("e.g. zephvion-fix").desired_width(f32::INFINITY));
                 ui.add_space(6.0);
 
-                ui.label(egui::RichText::new("PROMPT").size(10.0).color(DIM));
+                ui.label(egui::RichText::new("PROMPT").size(12.0).color(TEXT_3));
                 ui.add(egui::TextEdit::multiline(&mut self.launcher.prompt).desired_rows(4).desired_width(f32::INFINITY));
                 ui.add_space(8.0);
 
@@ -1605,11 +1587,11 @@ impl NukeApp {
                 ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(egui::RichText::new("Launch").color(Color32::WHITE)).fill(CLAUDE)).clicked() {
+                    if ui.add(egui::Button::new(egui::RichText::new("Launch").color(ON_ACCENT)).fill(ACCENT)).clicked() {
                         should_launch = true;
                     }
                     if !self.launcher.status.is_empty() {
-                        ui.label(egui::RichText::new(&self.launcher.status).monospace().size(11.0).color(MUTED));
+                        ui.label(egui::RichText::new(&self.launcher.status).monospace().size(12.0).color(TEXT_2));
                     }
                 });
             });
@@ -1673,18 +1655,18 @@ impl NukeApp {
     fn draw_topbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("topbar")
             .exact_height(44.0)
-            .frame(egui::Frame::none().fill(BG_BAR).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::symmetric(12.0, 0.0)))
+            .frame(egui::Frame::none().fill(BG_SIDEBAR).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12.0, 0.0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     // Brand mark
                     let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                    ui.painter().rect_filled(mark_rect, Rounding::same(5.0), N8N);
+                    ui.painter().rect_filled(mark_rect, Rounding::same(8.0), ACCENT);
                     ui.painter().text(
                         mark_rect.center(),
                         Align2::CENTER_CENTER,
                         "N",
                         FontId::proportional(13.0),
-                        Color32::WHITE,
+                        ON_ACCENT,
                     );
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("NUKE").strong().size(14.0).color(TEXT));
@@ -1696,11 +1678,11 @@ impl NukeApp {
                         let btn = egui::Button::new(
                             egui::RichText::new(label)
                                 .size(12.0)
-                                .color(if active { TEXT } else { MUTED }),
+                                .color(if active { TEXT } else { TEXT_2 }),
                         )
-                        .fill(if active { BG_NODE } else { Color32::TRANSPARENT })
+                        .fill(if active { SURFACE_RAISED } else { Color32::TRANSPARENT })
                         .stroke(Stroke::new(1.0_f32, if active { BORDER } else { Color32::TRANSPARENT }))
-                        .rounding(Rounding::same(5.0));
+                        .rounding(Rounding::same(8.0));
                         if ui.add(btn).clicked() {
                             self.tab = t;
                         }
@@ -1713,12 +1695,12 @@ impl NukeApp {
                         let need_btn = egui::Button::new(
                             egui::RichText::new(format!("{n} need you"))
                                 .strong()
-                                .size(11.5)
-                                .color(Color32::from_rgb(0x14, 0x15, 0x18)),
+                                .size(12.0)
+                                .color(ON_ACCENT),
                         )
-                        .fill(AMBER)
+                        .fill(WAIT)
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(5.0));
+                        .rounding(Rounding::same(8.0));
                         if ui
                             .add(need_btn)
                             .on_hover_text("Select & focus longest-waiting Claude (click again to cycle)")
@@ -1760,11 +1742,11 @@ impl NukeApp {
                             .collect::<Vec<_>>()
                             .join("\n");
                         let sf_btn = egui::Button::new(
-                            egui::RichText::new(sf_lbl).strong().size(11.5).color(WARN_RED),
+                            egui::RichText::new(sf_lbl).strong().size(12.0).color(WAIT),
                         )
-                        .fill(Color32::from_rgba_unmultiplied(WARN_RED.r(), WARN_RED.g(), WARN_RED.b(), 28))
-                        .stroke(Stroke::new(1.0_f32, WARN_RED))
-                        .rounding(Rounding::same(5.0));
+                        .fill(Color32::from_rgba_unmultiplied(WAIT.r(), WAIT.g(), WAIT.b(), 28))
+                        .stroke(Stroke::new(1.0_f32, WAIT))
+                        .rounding(Rounding::same(8.0));
                         if ui.add(sf_btn).on_hover_text(tip).clicked() {
                             let colliding_ids: Vec<String> = self
                                 .graph_nodes
@@ -1794,24 +1776,24 @@ impl NukeApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let ins_btn = egui::Button::new(
                             egui::RichText::new("Inspector")
-                                .size(11.5)
-                                .color(if self.show_inspector { TEXT } else { MUTED }),
+                                .size(12.0)
+                                .color(if self.show_inspector { TEXT } else { TEXT_2 }),
                         )
-                        .fill(if self.show_inspector { BG_NODE } else { Color32::TRANSPARENT })
+                        .fill(if self.show_inspector { SURFACE_RAISED } else { Color32::TRANSPARENT })
                         .stroke(Stroke::new(1.0_f32, BORDER))
-                        .rounding(Rounding::same(5.0));
+                        .rounding(Rounding::same(8.0));
                         if ui.add(ins_btn).clicked() {
                             self.show_inspector = !self.show_inspector;
                         }
 
                         let notify_btn = egui::Button::new(
                             egui::RichText::new(if self.notify_enabled { "Notify" } else { "Notify Off" })
-                                .size(11.5)
-                                .color(if self.notify_enabled { OK } else { MUTED }),
+                                .size(12.0)
+                                .color(if self.notify_enabled { OK } else { TEXT_2 }),
                         )
-                        .fill(if self.notify_enabled { BG_NODE } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0_f32, if self.notify_enabled { BORDER_STRONG } else { BORDER }))
-                        .rounding(Rounding::same(5.0));
+                        .fill(if self.notify_enabled { SURFACE_RAISED } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0_f32, if self.notify_enabled { EDGE } else { BORDER }))
+                        .rounding(Rounding::same(8.0));
                         if ui
                             .add(notify_btn)
                             .on_hover_text("Send desktop notification when a Claude session enters waiting")
@@ -1825,11 +1807,11 @@ impl NukeApp {
                         }
 
                         let claude_btn = egui::Button::new(
-                            egui::RichText::new("+ Claude").size(11.5).color(Color32::WHITE),
+                            egui::RichText::new("+ Claude").size(12.0).color(ON_ACCENT),
                         )
-                        .fill(CLAUDE)
+                        .fill(ACCENT)
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(5.0));
+                        .rounding(Rounding::same(8.0));
                         if ui.add(claude_btn).on_hover_text("Launch headless Claude (/rc enabled by default)").clicked() {
                             self.launcher.open = !self.launcher.open;
                             self.launcher.status.clear();
@@ -1837,12 +1819,12 @@ impl NukeApp {
 
                         let hist_btn = egui::Button::new(
                             egui::RichText::new("History")
-                                .size(11.5)
-                                .color(if self.history_open { TEXT } else { MUTED }),
+                                .size(12.0)
+                                .color(if self.history_open { TEXT } else { TEXT_2 }),
                         )
-                        .fill(if self.history_open { BG_NODE } else { Color32::TRANSPARENT })
+                        .fill(if self.history_open { SURFACE_RAISED } else { Color32::TRANSPARENT })
                         .stroke(Stroke::new(1.0_f32, BORDER))
-                        .rounding(Rounding::same(5.0));
+                        .rounding(Rounding::same(8.0));
                         if ui.add(hist_btn).on_hover_text("Resume old Claude conversations in Kitty").clicked() {
                             self.history_open = !self.history_open;
                             if self.history_open {
@@ -1866,10 +1848,10 @@ impl NukeApp {
 
                         ui.separator();
                         let s = &self.state;
-                        ui.label(egui::RichText::new(format!("{} procs", s.total_procs)).monospace().size(11.5).color(MUTED));
-                        ui.label(egui::RichText::new(format!("{:.1}/{:.1}G", s.memory.used_gb, s.memory.total_gb)).monospace().size(11.5).color(MUTED));
-                        ui.label(egui::RichText::new(format!("AGY {}", s.agy_count)).monospace().size(11.5).color(AGY));
-                        ui.label(egui::RichText::new(format!("Claude {}", s.claude_count)).monospace().size(11.5).color(CLAUDE));
+                        ui.label(egui::RichText::new(format!("{} procs", s.total_procs)).monospace().size(12.0).color(TEXT_2));
+                        ui.label(egui::RichText::new(format!("{:.1}/{:.1}G", s.memory.used_gb, s.memory.total_gb)).monospace().size(12.0).color(TEXT_2));
+                        ui.label(egui::RichText::new(format!("AGY {}", s.agy_count)).monospace().size(12.0).color(LINK));
+                        ui.label(egui::RichText::new(format!("Claude {}", s.claude_count)).monospace().size(12.0).color(ACCENT));
                     });
                 });
             });
@@ -1884,17 +1866,17 @@ impl NukeApp {
             .resizable(true)
             .default_width(300.0)
             .width_range(240.0..=520.0)
-            .frame(egui::Frame::none().fill(BG_BAR).stroke(Stroke::new(1.0, BORDER)).inner_margin(egui::Margin::same(12.0)))
+            .frame(egui::Frame::none().fill(BG_SIDEBAR).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::same(12.0)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let Some(sel) = self.selection.clone() else {
                         ui.label(egui::RichText::new("Inspector").strong().size(13.0).color(TEXT));
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Click any node or drawing to inspect or edit it.").size(12.0).color(DIM));
+                        ui.label(egui::RichText::new("Click any node or drawing to inspect or edit it.").size(12.0).color(TEXT_3));
                         ui.add_space(14.0);
                         ui.separator();
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Shortcuts").size(11.0).color(DIM));
+                        ui.label(egui::RichText::new("Shortcuts").size(12.0).color(TEXT_3));
                         for (k, v) in [
                             ("1", "Select / Move"),
                             ("2", "Pan (Hand)"),
@@ -1909,8 +1891,8 @@ impl NukeApp {
                             ("Del", "Delete selected"),
                         ] {
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(k).monospace().size(11.0).color(N8N));
-                                ui.label(egui::RichText::new(v).size(11.5).color(MUTED));
+                                ui.label(egui::RichText::new(k).monospace().size(12.0).color(ACCENT));
+                                ui.label(egui::RichText::new(v).size(12.0).color(TEXT_2));
                             });
                         }
                         return;
@@ -1930,7 +1912,7 @@ impl NukeApp {
         };
         let mut open_req: Option<(i32, String, bool)> = None;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(node.badge).monospace().size(11.0).color(node.accent));
+            ui.label(egui::RichText::new(node.badge).monospace().size(12.0).color(node.accent));
             ui.label(egui::RichText::new(&node.title).strong().size(13.5).color(TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let target = match &node.kind {
@@ -1946,9 +1928,9 @@ impl NukeApp {
                 };
                 if let Some((pid, cwd, is_c)) = target {
                     let (br, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                    let bg = if resp.hovered() { BG_NODE } else { Color32::TRANSPARENT };
-                    ui.painter().rect_filled(br, Rounding::same(4.0), bg);
-                    paint_open_icon(ui.painter(), br.shrink(4.0), if resp.hovered() { Color32::WHITE } else { MUTED });
+                    let bg = if resp.hovered() { SURFACE_RAISED } else { Color32::TRANSPARENT };
+                    ui.painter().rect_filled(br, Rounding::same(8.0), bg);
+                    paint_open_icon(ui.painter(), br.shrink(4.0), if resp.hovered() { TEXT } else { TEXT_2 });
                     if resp.on_hover_text("Open in Kitty").clicked() {
                         open_req = Some((pid, cwd, is_c));
                     }
@@ -1961,7 +1943,7 @@ impl NukeApp {
             self.open_in_kitty(pid, &cwd, is_c);
         }
 
-        // Kill / Stop session controls for Claude & AGY nodes
+        // Kill / Stop session controls for Claude & LINK nodes
         let kill_target = match &node.kind {
             NodeKind::Claude(ci) => self.state.claudes.get(*ci).map(|c| c.pid),
             NodeKind::AgySub(ci, ai) => self
@@ -1981,13 +1963,13 @@ impl NukeApp {
                     .is_some_and(|(p, until)| p == pid && Instant::now() < until);
                 if armed {
                     if ui
-                        .add(egui::Button::new(egui::RichText::new("Confirm Stop").color(Color32::WHITE)).fill(N8N))
+                        .add(egui::Button::new(egui::RichText::new("Confirm Stop").color(ON_ACCENT)).fill(ACCENT))
                         .clicked()
                     {
                         do_kill = Some(false);
                     }
                     if ui
-                        .add(egui::Button::new(egui::RichText::new("Force (-9)").color(Color32::WHITE)).fill(Color32::from_rgb(0xb9, 0x1c, 0x1c)))
+                        .add(egui::Button::new(egui::RichText::new("Force (-9)").color(TEXT)).fill(theme::ACCENT_DANGER))
                         .clicked()
                     {
                         do_kill = Some(true);
@@ -1996,7 +1978,7 @@ impl NukeApp {
                         self.confirm_kill = None;
                     }
                 } else if ui
-                    .add(egui::Button::new(egui::RichText::new("Kill Session").color(N8N)).stroke(Stroke::new(1.0_f32, N8N)))
+                    .add(egui::Button::new(egui::RichText::new("Kill Session").color(ACCENT)).stroke(Stroke::new(1.0_f32, ACCENT)))
                     .clicked()
                 {
                     self.confirm_kill = Some((pid, Instant::now() + Duration::from_secs(5)));
@@ -2026,7 +2008,7 @@ impl NukeApp {
                     kv_row_colored(ui, "Status", &st_label, status_color(c.session.status));
                     if !c.session.waiting_for.is_empty() {
                         ui.add_space(4.0);
-                        section_box_accent(ui, "Waiting For", &c.session.waiting_for, AMBER);
+                        section_box_accent(ui, "Waiting For", &c.session.waiting_for, WAIT);
                         ui.add_space(4.0);
                     }
                     kv_row(ui, "PID", &c.pid.to_string());
@@ -2047,9 +2029,9 @@ impl NukeApp {
                             "Git",
                             &gstr,
                             if !c.collisions.is_empty() {
-                                WARN_RED
+                                WAIT
                             } else if g.dirty_count > 0 {
-                                AMBER
+                                WAIT
                             } else {
                                 TEXT
                             },
@@ -2062,7 +2044,7 @@ impl NukeApp {
                             ui,
                             "Shared Folder Collision",
                             &c.collisions.join("\n"),
-                            WARN_RED,
+                            WAIT,
                         );
                     }
                     if let Some(cmd) = &c.running_cmd {
@@ -2102,11 +2084,11 @@ impl NukeApp {
                     section_box(ui, &lbl, &c.session.latest_action);
                     if !c.session.tail_lines.is_empty() {
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("LIVE LOG").size(10.0).color(DIM));
+                        ui.label(egui::RichText::new("LIVE LOG").size(12.0).color(TEXT_3));
                         egui::Frame::none()
-                            .fill(BG_INPUT)
+                            .fill(SURFACE)
                             .stroke(Stroke::new(1.0_f32, BORDER))
-                            .rounding(Rounding::same(5.0))
+                            .rounding(Rounding::same(8.0))
                             .inner_margin(egui::Margin::same(7.0))
                             .show(ui, |ui| {
                                 egui::ScrollArea::vertical()
@@ -2115,23 +2097,23 @@ impl NukeApp {
                                     .stick_to_bottom(true)
                                     .show(ui, |ui| {
                                         for ln in &c.session.tail_lines {
-                                            ui.label(egui::RichText::new(ln).monospace().size(10.0).color(MUTED));
+                                            ui.label(egui::RichText::new(ln).monospace().size(12.0).color(TEXT_2));
                                         }
                                     });
                             });
                     }
                     if !c.session.recent_actions.is_empty() {
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("RECENT").size(10.0).color(DIM));
+                        ui.label(egui::RichText::new("RECENT").size(12.0).color(TEXT_3));
                         for act in &c.session.recent_actions {
                             egui::Frame::none()
-                                .fill(BG_INPUT)
+                                .fill(SURFACE)
                                 .stroke(Stroke::new(1.0_f32, BORDER))
-                                .rounding(Rounding::same(4.0))
+                                .rounding(Rounding::same(8.0))
                                 .inner_margin(egui::Margin::symmetric(7.0, 5.0))
                                 .show(ui, |ui| {
-                                    ui.label(egui::RichText::new(&act.name).monospace().size(10.5).color(CLAUDE));
-                                    ui.label(egui::RichText::new(&act.text).monospace().size(10.5).color(TEXT));
+                                    ui.label(egui::RichText::new(&act.name).monospace().size(12.0).color(ACCENT));
+                                    ui.label(egui::RichText::new(&act.text).monospace().size(12.0).color(TEXT));
                                 });
                             ui.add_space(3.0);
                         }
@@ -2152,13 +2134,13 @@ impl NukeApp {
                 if let Some(c) = self.state.claudes.get(*ci) {
                     for ch in &c.other_children {
                         egui::Frame::none()
-                            .fill(BG_INPUT)
-                            .stroke(Stroke::new(1.0, BORDER))
-                            .rounding(Rounding::same(4.0))
+                            .fill(SURFACE)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .rounding(Rounding::same(8.0))
                             .inner_margin(egui::Margin::symmetric(7.0, 5.0))
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new(format!("{} · {}", ch.pid, ch.comm)).monospace().size(10.5).color(CLAUDE));
-                                ui.label(egui::RichText::new(&ch.label).monospace().size(11.0).color(TEXT));
+                                ui.label(egui::RichText::new(format!("{} · {}", ch.pid, ch.comm)).monospace().size(12.0).color(ACCENT));
+                                ui.label(egui::RichText::new(&ch.label).monospace().size(12.0).color(TEXT));
                             });
                         ui.add_space(4.0);
                     }
@@ -2182,16 +2164,16 @@ impl NukeApp {
 
         // Color swatches
         if self.items[idx].color_hex().is_some() {
-            ui.label(egui::RichText::new("COLOR").size(10.0).color(DIM));
+            ui.label(egui::RichText::new("COLOR").size(12.0).color(TEXT_3));
             ui.horizontal(|ui| {
-                let current = self.items[idx].color_hex().unwrap_or(PALETTE[0]).to_string();
-                for hex in PALETTE {
+                let current = self.items[idx].color_hex().unwrap_or(theme::SWATCHES[0]).to_string();
+                for hex in theme::SWATCHES {
                     let c = parse_hex(hex);
                     let active = current.eq_ignore_ascii_case(hex);
                     let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
                     ui.painter().circle_filled(r.center(), 8.0, c);
                     if active {
-                        ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(1.5, Color32::WHITE));
+                        ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(1.5_f32, TEXT));
                     }
                     if resp.clicked() {
                         self.flush_inspector_undo();
@@ -2216,7 +2198,7 @@ impl NukeApp {
             .collect();
         match &mut self.items[idx] {
             BoardItem::Rect { x1, y1, x2, y2, stroke_width, fill_alpha, label, pinned_node, .. } => {
-                ui.label(egui::RichText::new("LABEL").size(10.0).color(DIM));
+                ui.label(egui::RichText::new("LABEL").size(12.0).color(TEXT_3));
                 let r = ui.text_edit_singleline(label);
                 let c = r.changed();
                 if c {
@@ -2284,7 +2266,7 @@ impl NukeApp {
                 gestures.push((r, c));
             }
             BoardItem::Text { text, font_size, .. } => {
-                ui.label(egui::RichText::new("TEXT").size(10.0).color(DIM));
+                ui.label(egui::RichText::new("TEXT").size(12.0).color(TEXT_3));
                 let r = ui.add(egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY));
                 let c = r.changed();
                 if c {
@@ -2300,7 +2282,7 @@ impl NukeApp {
                 gestures.push((r, c));
             }
             BoardItem::Note { text, w, font_size, pinned_node, .. } => {
-                ui.label(egui::RichText::new("NOTE").size(10.0).color(DIM));
+                ui.label(egui::RichText::new("NOTE").size(12.0).color(TEXT_3));
                 let r = ui.add(egui::TextEdit::multiline(text).desired_rows(5).desired_width(f32::INFINITY));
                 let c = r.changed();
                 if c {
@@ -2409,7 +2391,7 @@ impl NukeApp {
                 changed = true;
             }
             if ui
-                .add(egui::Button::new(egui::RichText::new("Delete").color(N8N)))
+                .add(egui::Button::new(egui::RichText::new("Delete").color(ACCENT)))
                 .clicked()
             {
                 self.flush_inspector_undo();
@@ -2427,7 +2409,7 @@ impl NukeApp {
 
     fn draw_canvas(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_CANVAS))
+            .frame(egui::Frame::none().fill(BG_BOARD))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 if !self.initialized_fit && self.has_completed_initial_scan {
@@ -2477,7 +2459,7 @@ impl NukeApp {
                 while y < rect.bottom() {
                     let mut x = rect.left() + ox;
                     while x < rect.right() {
-                        painter.circle_filled(Pos2::new(x, y), 1.0, DOT_COLOR);
+                        painter.circle_filled(Pos2::new(x, y), 1.0, theme::BOARD_DOT);
                         x += step;
                     }
                     y += step;
@@ -2506,7 +2488,7 @@ impl NukeApp {
                 for (a, b) in &self.align_guides {
                     let sa = self.world_to_screen(rect, *a);
                     let sb = self.world_to_screen(rect, *b);
-                    painter.line_segment([sa, sb], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xff, 0x6d, 0x5a, 150)));
+                    painter.line_segment([sa, sb], Stroke::new(1.0_f32, theme::tint(ACCENT, 150)));
                 }
 
                 // 6. Selection boxes (multi-select + single resize handles)
@@ -2528,8 +2510,8 @@ impl NukeApp {
                 if let Some(DragMode::Marquee { start_world, cur_world }) = &self.drag {
                     let wr = Rect::from_two_pos(*start_world, *cur_world);
                     let sr = Rect::from_min_max(self.world_to_screen(rect, wr.min), self.world_to_screen(rect, wr.max));
-                    painter.rect_filled(sr, Rounding::same(2.0), Color32::from_rgba_unmultiplied(0xff, 0x6d, 0x5a, 28));
-                    painter.rect_stroke(sr, Rounding::same(2.0), Stroke::new(1.2_f32, N8N));
+                    painter.rect_filled(sr, Rounding::same(2.0), theme::tint(ACCENT, 28));
+                    painter.rect_stroke(sr, Rounding::same(2.0), Stroke::new(1.2_f32, ACCENT));
                 }
 
                 // 6. Inline text / note editor overlay
@@ -2545,14 +2527,14 @@ impl NukeApp {
                 if let Some((msg, until)) = &self.clipboard_note_toast {
                     if Instant::now() < *until {
                         let p = Pos2::new(rect.right() - 14.0, rect.bottom() - 14.0);
-                        let g = painter.layout_no_wrap(msg.clone(), FontId::monospace(11.0), MUTED);
+                        let g = painter.layout_no_wrap(msg.clone(), FontId::monospace(11.0), TEXT_2);
                         let tr = Rect::from_min_size(
                             Pos2::new(p.x - g.size().x - 16.0, p.y - g.size().y - 10.0),
                             g.size() + Vec2::new(16.0, 10.0),
                         );
-                        painter.rect_filled(tr, Rounding::same(5.0), BG_BAR);
-                        painter.rect_stroke(tr, Rounding::same(5.0), Stroke::new(1.0, BORDER));
-                        painter.galley(tr.min + Vec2::new(8.0, 5.0), g, MUTED);
+                        painter.rect_filled(tr, Rounding::same(8.0), BG_SIDEBAR);
+                        painter.rect_stroke(tr, Rounding::same(8.0), Stroke::new(1.0_f32, BORDER));
+                        painter.galley(tr.min + Vec2::new(8.0, 5.0), g, TEXT_2);
                     } else {
                         self.clipboard_note_toast = None;
                     }
@@ -3101,7 +3083,7 @@ impl NukeApp {
             let p2 = Pos2::new(p3.x - dx, p3.y);
 
             let active = sel_node.is_some_and(|s| s == e.from || s == e.to);
-            let color = if active { N8N } else { e.color };
+            let color = if active { ACCENT } else { e.color };
             let width = if active { 2.3_f32 } else { 1.75_f32 };
 
             let bez = egui::epaint::CubicBezierShape::from_points_stroke(
@@ -3140,16 +3122,16 @@ impl NukeApp {
             }
 
             if !e.label.is_empty() && self.zoom > 0.45 {
-                let g = painter.layout_no_wrap(e.label.to_string(), FontId::monospace((9.5 * self.zoom).max(8.0)), MUTED);
+                let g = painter.layout_no_wrap(e.label.to_string(), FontId::monospace((9.5 * self.zoom).max(8.0)), TEXT_2);
                 let lr = Rect::from_center_size(mid, g.size() + Vec2::new(10.0, 5.0));
-                painter.rect_filled(lr, Rounding::same(4.0), BG_CANVAS);
-                painter.rect_stroke(lr, Rounding::same(4.0), Stroke::new(1.0, BORDER));
-                painter.galley(lr.min + Vec2::new(5.0, 2.5), g, MUTED);
+                painter.rect_filled(lr, Rounding::same(8.0), BG_BOARD);
+                painter.rect_stroke(lr, Rounding::same(8.0), Stroke::new(1.0_f32, BORDER));
+                painter.galley(lr.min + Vec2::new(5.0, 2.5), g, TEXT_2);
             }
 
             if let Some(dot_p) = pulse_pt {
-                painter.circle_filled(dot_p, 3.6 * self.zoom.max(0.7), AGY);
-                painter.circle_filled(dot_p, 1.8 * self.zoom.max(0.7), Color32::WHITE);
+                painter.circle_filled(dot_p, 3.6 * self.zoom.max(0.7), LINK);
+                painter.circle_filled(dot_p, 1.8 * self.zoom.max(0.7), TEXT);
             }
         }
     }
@@ -3197,18 +3179,18 @@ impl NukeApp {
             let has_collision = n.meta_git.as_ref().is_some_and(|(_, _, col)| *col);
             let rounding = Rounding::same(8.0 * self.zoom);
 
-            painter.rect_filled(nr, rounding, BG_NODE);
+            painter.rect_filled(nr, rounding, SURFACE_RAISED);
             if has_collision {
-                painter.rect_stroke(nr, rounding, Stroke::new(2.0_f32, WARN_RED));
+                painter.rect_stroke(nr, rounding, Stroke::new(2.0_f32, WAIT));
                 if selected {
                     painter.rect_stroke(
                         nr.expand(3.0_f32),
                         Rounding::same(10.0 * self.zoom),
-                        Stroke::new(1.8_f32, N8N),
+                        Stroke::new(1.8_f32, ACCENT),
                     );
                 }
             } else {
-                let border_col = if selected { N8N } else { BORDER };
+                let border_col = if selected { ACCENT } else { BORDER };
                 let border_w = if selected { 2.0_f32 } else { 1.3_f32 };
                 painter.rect_stroke(nr, rounding, Stroke::new(border_w, border_col));
             }
@@ -3253,7 +3235,7 @@ impl NukeApp {
                     Align2::LEFT_TOP,
                     sub_t,
                     FontId::monospace((10.5 * self.zoom).max(7.0)),
-                    MUTED,
+                    TEXT_2,
                 );
             }
 
@@ -3278,12 +3260,12 @@ impl NukeApp {
                         painter.circle_filled(
                             dot_pos,
                             halo_r,
-                            Color32::from_rgba_unmultiplied(AMBER.r(), AMBER.g(), AMBER.b(), halo_a),
+                            Color32::from_rgba_unmultiplied(WAIT.r(), WAIT.g(), WAIT.b(), halo_a),
                         );
-                        painter.circle_filled(dot_pos, 4.0 * self.zoom, AMBER);
+                        painter.circle_filled(dot_pos, 4.0 * self.zoom, WAIT);
                     }
                     AgentStatus::Idle | AgentStatus::Unknown => {
-                        painter.circle_filled(dot_pos, 3.2 * self.zoom, GRAY_DOT);
+                        painter.circle_filled(dot_pos, 3.2 * self.zoom, TEXT_3);
                     }
                 }
             }
@@ -3294,16 +3276,16 @@ impl NukeApp {
                     Pos2::new(nr.right() - 39.0 * self.zoom, nr.top() + 7.5 * self.zoom),
                     Vec2::splat(13.0 * self.zoom),
                 );
-                paint_warn_icon(painter, wr, WARN_RED);
+                paint_warn_icon(painter, wr, WAIT);
             }
 
-            // Open-in-Kitty icon button (top-right corner on Claude & AGY nodes)
+            // Open-in-Kitty icon button (top-right corner on Claude & LINK nodes)
             if is_agent {
                 let br = Rect::from_min_size(
                     Pos2::new(nr.right() - 22.0 * self.zoom, nr.top() + 7.0 * self.zoom),
                     Vec2::splat(14.0 * self.zoom),
                 );
-                paint_open_icon(painter, br, MUTED);
+                paint_open_icon(painter, br, TEXT_2);
             }
 
             // Metadata row (status, git branch & dirty count, context tokens)
@@ -3315,10 +3297,10 @@ impl NukeApp {
                 let mut avail_right = max_x;
 
                 if let Some(ctx_str) = &n.meta_ctx {
-                    let g_ctx = painter.layout_no_wrap(ctx_str.clone(), meta_font.clone(), MUTED);
+                    let g_ctx = painter.layout_no_wrap(ctx_str.clone(), meta_font.clone(), TEXT_2);
                     let ctx_w = g_ctx.size().x;
                     if max_x - ctx_w > cur_x + 20.0 * self.zoom {
-                        painter.galley(Pos2::new(max_x - ctx_w, meta_y), g_ctx, MUTED);
+                        painter.galley(Pos2::new(max_x - ctx_w, meta_y), g_ctx, TEXT_2);
                         avail_right = max_x - ctx_w - 8.0 * self.zoom;
                     }
                 }
@@ -3334,18 +3316,18 @@ impl NukeApp {
                 }
 
                 if let Some((branch, dirty, collision)) = &n.meta_git {
-                    let g_sep = painter.layout_no_wrap(" · ".to_string(), meta_font.clone(), DIM);
+                    let g_sep = painter.layout_no_wrap(" · ".to_string(), meta_font.clone(), TEXT_3);
                     let sep_w = g_sep.size().x;
                     let dirty_str = if *dirty > 0 {
                         format!(" ●{dirty}")
                     } else {
                         String::new()
                     };
-                    let dirty_col = if *collision { WARN_RED } else { AMBER };
+                    let dirty_col = if *collision { WAIT } else { WAIT };
                     let branch_col = if *collision {
-                        WARN_RED
+                        WAIT
                     } else {
-                        Color32::from_rgb(0xc8, 0xcc, 0xd2)
+                        theme::ICON
                     };
                     let g_dirty = if dirty_str.is_empty() {
                         None
@@ -3355,7 +3337,7 @@ impl NukeApp {
                     let dirty_w = g_dirty.as_ref().map_or(0.0, |g| g.size().x);
                     let rem_for_branch = avail_right - cur_x - sep_w - dirty_w;
                     if rem_for_branch >= 18.0 * self.zoom {
-                        painter.galley(Pos2::new(cur_x, meta_y), g_sep, DIM);
+                        painter.galley(Pos2::new(cur_x, meta_y), g_sep, TEXT_3);
                         cur_x += sep_w;
                         let max_ch = (rem_for_branch / (5.8 * self.zoom)).max(3.0) as usize;
                         let br_txt = ellipsize(branch, max_ch);
@@ -3377,7 +3359,7 @@ impl NukeApp {
                 let fy = nr.bottom() - 24.0 * self.zoom;
                 painter.line_segment(
                     [Pos2::new(nr.left(), fy), Pos2::new(nr.right(), fy)],
-                    Stroke::new(1.0_f32, Color32::from_rgb(0x37, 0x39, 0x3e)),
+                    Stroke::new(1.0_f32, BORDER),
                 );
                 let has_spark = n.cpu_hist.len() >= 2 && self.zoom > 0.5;
                 let spark_w = if has_spark { 50.0 * self.zoom } else { 0.0 };
@@ -3386,9 +3368,9 @@ impl NukeApp {
                     let max_ch = (avail / (6.0 * self.zoom)).max(6.0) as usize;
                     let foot_t = ellipsize(&n.foot, max_ch);
                     let foot_col = if n.foot_is_running {
-                        Color32::from_rgb(0x88, 0xd4, 0xab)
+                        theme::OK_TEXT
                     } else {
-                        Color32::from_rgb(0xb5, 0xba, 0xc0)
+                        TEXT_2
                     };
                     painter.text(
                         Pos2::new(nr.left() + 10.0 * self.zoom, fy + 5.5 * self.zoom),
@@ -3423,13 +3405,13 @@ impl NukeApp {
             let pr = (4.5 * self.zoom).max(3.0);
             if n.has_in {
                 let pc = Pos2::new(nr.left(), nr.center().y);
-                painter.circle_filled(pc, pr, BG_BAR);
-                painter.circle_stroke(pc, pr, Stroke::new(1.5_f32, if n.accent == AGY { AGY } else { BORDER_STRONG }));
+                painter.circle_filled(pc, pr, BG_SIDEBAR);
+                painter.circle_stroke(pc, pr, Stroke::new(1.5_f32, if n.accent == LINK { LINK } else { EDGE }));
             }
             if n.has_out {
                 let pc = Pos2::new(nr.right(), nr.center().y);
-                painter.circle_filled(pc, pr, BG_BAR);
-                painter.circle_stroke(pc, pr, Stroke::new(1.5_f32, if n.accent == CLAUDE { CLAUDE } else { BORDER_STRONG }));
+                painter.circle_filled(pc, pr, BG_SIDEBAR);
+                painter.circle_stroke(pc, pr, Stroke::new(1.5_f32, if n.accent == ACCENT { ACCENT } else { EDGE }));
             }
         }
     }
@@ -3508,8 +3490,8 @@ impl NukeApp {
                     self.world_to_screen(canvas_rect, wr.max),
                 );
                 let bc = if color.eq_ignore_ascii_case("#9aa0a6") { BORDER } else { parse_hex(color) };
-                painter.rect_filled(sr, Rounding::same(6.0 * self.zoom), BG_NODE);
-                painter.rect_stroke(sr, Rounding::same(6.0 * self.zoom), Stroke::new(1.4, bc));
+                painter.rect_filled(sr, Rounding::same(6.0 * self.zoom), SURFACE_RAISED);
+                painter.rect_stroke(sr, Rounding::same(6.0 * self.zoom), Stroke::new(1.4_f32, bc));
                 let g = painter.layout(
                     text.clone(),
                     FontId::proportional((*font_size * self.zoom).max(8.0)),
@@ -3524,16 +3506,16 @@ impl NukeApp {
                     self.world_to_screen(canvas_rect, wr.min),
                     self.world_to_screen(canvas_rect, wr.max),
                 );
-                painter.rect_filled(sr, Rounding::same(6.0 * self.zoom), BG_NODE);
+                painter.rect_filled(sr, Rounding::same(6.0 * self.zoom), SURFACE_RAISED);
                 if let Some(tex) = self.ensure_image_texture(ctx, item) {
                     painter.image(
                         tex.id(),
                         sr.shrink(1.5),
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
+                        ON_ACCENT,
                     );
                 }
-                painter.rect_stroke(sr, Rounding::same(6.0 * self.zoom), Stroke::new(1.3, BORDER));
+                painter.rect_stroke(sr, Rounding::same(6.0 * self.zoom), Stroke::new(1.3_f32, BORDER));
             }
         }
     }
@@ -3549,13 +3531,13 @@ impl NukeApp {
         )
         .expand(4.0);
         if !matches!(item, BoardItem::Arrow { .. }) {
-            painter.rect_stroke(sr, Rounding::same(3.0), Stroke::new(1.2, N8N));
+            painter.rect_stroke(sr, Rounding::same(3.0), Stroke::new(1.2_f32, ACCENT));
         }
         if show_handles {
             for (_, wp) in item_handles(item, wr) {
                 let sp = self.world_to_screen(canvas_rect, wp);
-                painter.rect_filled(Rect::from_center_size(sp, Vec2::splat(9.0)), Rounding::same(2.0), BG_BAR);
-                painter.rect_stroke(Rect::from_center_size(sp, Vec2::splat(9.0)), Rounding::same(2.0), Stroke::new(1.5, N8N));
+                painter.rect_filled(Rect::from_center_size(sp, Vec2::splat(9.0)), Rounding::same(2.0), BG_SIDEBAR);
+                painter.rect_stroke(Rect::from_center_size(sp, Vec2::splat(9.0)), Rounding::same(2.0), Stroke::new(1.5_f32, ACCENT));
             }
         }
     }
@@ -3578,9 +3560,9 @@ impl NukeApp {
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::none()
-                    .fill(BG_INPUT)
-                    .stroke(Stroke::new(1.5, N8N))
-                    .rounding(Rounding::same(5.0))
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.5_f32, ACCENT))
+                    .rounding(Rounding::same(8.0))
                     .inner_margin(egui::Margin::symmetric(6.0, 4.0))
                     .show(ui, |ui| {
                         let resp = if edit.multiline {
@@ -3662,8 +3644,8 @@ impl NukeApp {
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::none()
-                    .fill(BG_BAR)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .fill(BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
                     .rounding(Rounding::same(7.0))
                     .inner_margin(egui::Margin::symmetric(6.0, 4.0))
                     .show(ui, |ui| {
@@ -3691,24 +3673,24 @@ impl NukeApp {
                                 let btn = egui::Button::new(
                                     egui::RichText::new(txt)
                                         .monospace()
-                                        .size(11.0)
-                                        .color(if active { Color32::WHITE } else { MUTED }),
+                                        .size(12.0)
+                                        .color(if active { ON_ACCENT } else { TEXT_2 }),
                                 )
-                                .fill(if active { N8N } else { Color32::TRANSPARENT })
+                                .fill(if active { ACCENT } else { Color32::TRANSPARENT })
                                 .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(4.0));
+                                .rounding(Rounding::same(8.0));
                                 if ui.add(btn).on_hover_text(tip).clicked() {
                                     self.tool = tool;
                                 }
                             }
                             ui.separator();
-                            for hex in PALETTE {
+                            for hex in theme::SWATCHES {
                                 let c = parse_hex(hex);
                                 let active = self.color_hex.eq_ignore_ascii_case(hex);
                                 let (sr, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
                                 ui.painter().circle_filled(sr.center(), 6.5, c);
                                 if active {
-                                    ui.painter().circle_stroke(sr.center(), 8.0, Stroke::new(1.5, Color32::WHITE));
+                                    ui.painter().circle_stroke(sr.center(), 8.0, Stroke::new(1.5_f32, TEXT));
                                 }
                                 if resp.clicked() {
                                     self.color_hex = hex.to_string();
@@ -3725,12 +3707,12 @@ impl NukeApp {
                             let snap_btn = egui::Button::new(
                                 egui::RichText::new("Snap")
                                     .monospace()
-                                    .size(10.5)
-                                    .color(if self.snap_to_grid { Color32::WHITE } else { MUTED }),
+                                    .size(12.0)
+                                    .color(if self.snap_to_grid { ON_ACCENT } else { TEXT_2 }),
                             )
-                            .fill(if self.snap_to_grid { N8N } else { Color32::TRANSPARENT })
+                            .fill(if self.snap_to_grid { ACCENT } else { Color32::TRANSPARENT })
                             .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(4.0));
+                            .rounding(Rounding::same(8.0));
                             if ui.add(snap_btn).on_hover_text("Snap to 20px grid").clicked() {
                                 self.snap_to_grid = !self.snap_to_grid;
                             }
@@ -3738,7 +3720,7 @@ impl NukeApp {
                             if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶").frame(false)).on_hover_text("Undo (Ctrl+Z)").clicked() {
                                 self.undo();
                             }
-                            if ui.add(egui::Button::new(egui::RichText::new("Paste").monospace().size(10.5).color(MUTED)).frame(false)).on_hover_text("Paste clipboard image or text").clicked() {
+                            if ui.add(egui::Button::new(egui::RichText::new("Paste").monospace().size(12.0).color(TEXT_2)).frame(false)).on_hover_text("Paste clipboard image or text").clicked() {
                                 self.item_clipboard.clear();
                                 self.clipboard_marker = None;
                                 self.paste_from_clipboard(rect, None);
@@ -3760,8 +3742,8 @@ impl NukeApp {
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::none()
-                    .fill(BG_BAR)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .fill(BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
                     .rounding(Rounding::same(6.0))
                     .inner_margin(egui::Margin::symmetric(6.0, 3.0))
                     .show(ui, |ui| {
@@ -3769,7 +3751,7 @@ impl NukeApp {
                             if ui.add(egui::Button::new("−").frame(false)).clicked() {
                                 self.zoom = (self.zoom / 1.15).max(0.28);
                             }
-                            ui.label(egui::RichText::new(format!("{}%", (self.zoom * 100.0).round())).monospace().size(11.0).color(MUTED));
+                            ui.label(egui::RichText::new(format!("{}%", (self.zoom * 100.0).round())).monospace().size(12.0).color(TEXT_2));
                             if ui.add(egui::Button::new("+").frame(false)).clicked() {
                                 self.zoom = (self.zoom * 1.15).min(2.5);
                             }
@@ -3787,7 +3769,7 @@ impl NukeApp {
 
     fn draw_table(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin::same(12.0)))
+            .frame(egui::Frame::none().fill(BG_BOARD).inner_margin(egui::Margin::same(12.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Filter PID, name, command…").desired_width(280.0));
@@ -3861,20 +3843,20 @@ impl NukeApp {
                         ui.end_row();
 
                         for p in rows.iter().take(250) {
-                            ui.label(egui::RichText::new(p.pid.to_string()).monospace().size(11.5));
-                            ui.label(egui::RichText::new(p.ppid.to_string()).monospace().size(11.5).color(DIM));
+                            ui.label(egui::RichText::new(p.pid.to_string()).monospace().size(12.0));
+                            ui.label(egui::RichText::new(p.ppid.to_string()).monospace().size(12.0).color(TEXT_3));
                             let tc = match p.tag.as_str() {
-                                "claude" => CLAUDE,
-                                "agy-subagent" => AGY,
-                                "agy-cli" => CLI,
-                                "agy-ide" => IDE,
-                                _ => MUTED,
+                                "claude" => ACCENT,
+                                "agy-subagent" => LINK,
+                                "agy-cli" => TEXT_2,
+                                "agy-ide" => TEXT_2,
+                                _ => TEXT_2,
                             };
-                            ui.label(egui::RichText::new(&p.tag).monospace().size(11.0).color(tc));
-                            ui.label(egui::RichText::new(&p.comm).monospace().size(11.5));
-                            ui.label(egui::RichText::new(format!("{:.1}", p.cpu_pct)).monospace().size(11.5).color(if p.cpu_pct >= 10.0 { N8N } else { TEXT }));
-                            ui.label(egui::RichText::new(format!("{:.1}M", p.mem_mb)).monospace().size(11.5));
-                            ui.label(egui::RichText::new(&p.uptime).monospace().size(11.0).color(DIM));
+                            ui.label(egui::RichText::new(&p.tag).monospace().size(12.0).color(tc));
+                            ui.label(egui::RichText::new(&p.comm).monospace().size(12.0));
+                            ui.label(egui::RichText::new(format!("{:.1}", p.cpu_pct)).monospace().size(12.0).color(if p.cpu_pct >= 10.0 { ACCENT } else { TEXT }));
+                            ui.label(egui::RichText::new(format!("{:.1}M", p.mem_mb)).monospace().size(12.0));
+                            ui.label(egui::RichText::new(&p.uptime).monospace().size(12.0).color(TEXT_3));
                             let is_self_or_init = p.pid <= 1 || p.pid as u32 == std::process::id();
                             if !is_self_or_init {
                                 let armed = self
@@ -3882,23 +3864,23 @@ impl NukeApp {
                                     .is_some_and(|(kp, until)| kp == p.pid && Instant::now() < until);
                                 if armed {
                                     ui.horizontal(|ui| {
-                                        if ui.add(egui::Button::new(egui::RichText::new("Stop").color(Color32::WHITE).size(10.5)).fill(N8N)).clicked() {
+                                        if ui.add(egui::Button::new(egui::RichText::new("Stop").color(ON_ACCENT).size(12.0)).fill(ACCENT)).clicked() {
                                             table_kill = Some((p.pid, false));
                                         }
-                                        if ui.add(egui::Button::new(egui::RichText::new("-9").color(Color32::WHITE).size(10.5)).fill(Color32::from_rgb(0xb9, 0x1c, 0x1c))).on_hover_text("Force kill (SIGKILL)").clicked() {
+                                        if ui.add(egui::Button::new(egui::RichText::new("-9").color(TEXT).size(12.0)).fill(theme::ACCENT_DANGER)).on_hover_text("Force kill (SIGKILL)").clicked() {
                                             table_kill = Some((p.pid, true));
                                         }
-                                        if ui.add(egui::Button::new(egui::RichText::new("×").color(MUTED).size(10.5)).frame(false)).on_hover_text("Cancel").clicked() {
+                                        if ui.add(egui::Button::new(egui::RichText::new("×").color(TEXT_2).size(12.0)).frame(false)).on_hover_text("Cancel").clicked() {
                                             self.confirm_kill = None;
                                         }
                                     });
-                                } else if ui.add(egui::Button::new(egui::RichText::new("Kill").color(N8N).size(10.5)).frame(false)).clicked() {
+                                } else if ui.add(egui::Button::new(egui::RichText::new("Kill").color(ACCENT).size(12.0)).frame(false)).clicked() {
                                     self.confirm_kill = Some((p.pid, Instant::now() + Duration::from_secs(5)));
                                 }
                             } else {
                                 ui.label("");
                             }
-                            ui.label(egui::RichText::new(ellipsize(&p.cmd, 90)).monospace().size(11.0).color(MUTED));
+                            ui.label(egui::RichText::new(ellipsize(&p.cmd, 90)).monospace().size(12.0).color(TEXT_2));
                             ui.end_row();
                         }
                     });
@@ -4032,9 +4014,9 @@ fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
             "Git",
             &gstr,
             if !a.collisions.is_empty() {
-                WARN_RED
+                WAIT
             } else if g.dirty_count > 0 {
-                AMBER
+                WAIT
             } else {
                 TEXT
             },
@@ -4047,7 +4029,7 @@ fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
             ui,
             "Shared Folder Collision",
             &a.collisions.join("\n"),
-            WARN_RED,
+            WAIT,
         );
     }
     if let Some(cmd) = &a.running_cmd {
@@ -4065,11 +4047,11 @@ fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
     section_box(ui, "Prompt", if a.prompt.is_empty() { &a.cmdline } else { &a.prompt });
     if !a.tail_lines.is_empty() {
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("LIVE LOG").size(10.0).color(DIM));
+        ui.label(egui::RichText::new("LIVE LOG").size(12.0).color(TEXT_3));
         egui::Frame::none()
-            .fill(BG_INPUT)
+            .fill(SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .rounding(Rounding::same(5.0))
+            .rounding(Rounding::same(8.0))
             .inner_margin(egui::Margin::same(7.0))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
@@ -4078,7 +4060,7 @@ fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         for ln in &a.tail_lines {
-                            ui.label(egui::RichText::new(ln).monospace().size(10.0).color(MUTED));
+                            ui.label(egui::RichText::new(ln).monospace().size(12.0).color(TEXT_2));
                         }
                     });
             });
@@ -4110,8 +4092,8 @@ fn kv_row(ui: &mut Ui, k: &str, v: &str) {
 
 fn kv_row_colored(ui: &mut Ui, k: &str, v: &str, color: Color32) {
     ui.horizontal_top(|ui| {
-        ui.add_sized([68.0, 16.0], egui::Label::new(egui::RichText::new(k).monospace().size(11.0).color(DIM)));
-        ui.add(egui::Label::new(egui::RichText::new(v).monospace().size(11.0).color(color)).wrap());
+        ui.add_sized([68.0, 16.0], egui::Label::new(egui::RichText::new(k).monospace().size(12.0).color(TEXT_3)));
+        ui.add(egui::Label::new(egui::RichText::new(v).monospace().size(12.0).color(color)).wrap());
     });
 }
 
@@ -4120,14 +4102,14 @@ fn section_box(ui: &mut Ui, title: &str, body: &str) {
 }
 
 fn section_box_accent(ui: &mut Ui, title: &str, body: &str, border_color: Color32) {
-    ui.label(egui::RichText::new(title.to_uppercase()).size(10.0).color(if border_color == BORDER { DIM } else { border_color }));
+    ui.label(egui::RichText::new(title.to_uppercase()).size(12.0).color(if border_color == BORDER { TEXT_3 } else { border_color }));
     egui::Frame::none()
-        .fill(BG_INPUT)
+        .fill(SURFACE)
         .stroke(Stroke::new(1.0_f32, border_color))
-        .rounding(Rounding::same(5.0))
+        .rounding(Rounding::same(8.0))
         .inner_margin(egui::Margin::same(8.0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(if body.is_empty() { "—" } else { body }).monospace().size(11.0).color(TEXT));
+            ui.label(egui::RichText::new(if body.is_empty() { "—" } else { body }).monospace().size(12.0).color(TEXT));
         });
 }
 
@@ -4141,15 +4123,15 @@ fn paint_warn_icon(painter: &Painter, r: Rect, color: Color32) {
         Align2::CENTER_CENTER,
         "!",
         FontId::monospace((r.height() * 0.72).max(7.0)),
-        Color32::WHITE,
+        ON_ACCENT,
     );
 }
 
 fn status_color(status: AgentStatus) -> Color32 {
     match status {
         AgentStatus::Working => OK,
-        AgentStatus::Waiting => AMBER,
-        AgentStatus::Idle | AgentStatus::Unknown => GRAY_DOT,
+        AgentStatus::Waiting => WAIT,
+        AgentStatus::Idle | AgentStatus::Unknown => TEXT_3,
     }
 }
 
@@ -4399,7 +4381,7 @@ fn parse_hex(s: &str) -> Color32 {
         let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(0xa6);
         return Color32::from_rgb(r, g, b);
     }
-    MUTED
+    TEXT_2
 }
 
 fn ellipsize(s: &str, max_chars: usize) -> String {
@@ -4475,20 +4457,6 @@ fn apply_rect_size(
     if let Some(h) = new_h {
         *y2 = *y1 + h;
     }
-}
-
-fn apply_n8n_theme(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
-    v.window_fill = BG_BAR;
-    v.panel_fill = BG_BAR;
-    v.extreme_bg_color = BG_INPUT;
-    v.widgets.inactive.bg_fill = BG_NODE;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
-    v.widgets.active.bg_stroke = Stroke::new(1.0, N8N);
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(0xff, 0x6d, 0x5a, 70);
-    v.selection.stroke = Stroke::new(1.0, N8N);
-    ctx.set_visuals(v);
 }
 
 #[cfg(test)]
@@ -4837,7 +4805,7 @@ mod tests {
             refresh_secs: 0,
             tab: Tab::Canvas,
             tool: Tool::Select,
-            color_hex: PALETTE[0].to_string(),
+            color_hex: theme::SWATCHES[0].to_string(),
             stroke_width: 2.0,
             show_inspector: true,
             pan: Vec2::new(80.0, 80.0),
@@ -5019,7 +4987,7 @@ mod tests {
                     .width_range(240.0..=520.0)
                     .frame(
                         egui::Frame::none()
-                            .fill(BG_BAR)
+                            .fill(BG_SIDEBAR)
                             .stroke(Stroke::new(1.0_f32, BORDER))
                             .inner_margin(egui::Margin::same(12.0)),
                     )
