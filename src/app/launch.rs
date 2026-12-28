@@ -38,7 +38,9 @@ pub fn is_channel_warning(screen: &str) -> bool {
 
 fn tmux(socket: &str) -> Command {
     let mut cmd = Command::new("tmux");
-    cmd.args(["-L", socket]).stdin(Stdio::null());
+    // No user config: plugins such as tmux-continuum would restore the person's saved
+    // sessions into this server.
+    cmd.args(["-L", socket, "-f", "/dev/null"]).stdin(Stdio::null());
     cmd
 }
 
