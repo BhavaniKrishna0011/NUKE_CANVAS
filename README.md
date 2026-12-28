@@ -1,17 +1,60 @@
 # NUKE Canvas
 
-Native Rust desktop dashboard (`eframe` / `egui`) for monitoring live Claude Code and AGY CLI subagent process trees on an n8n-style node canvas with Excalidraw-style editing.
+Native Rust desktop application (`eframe` / `egui`) for monitoring live **Claude Code** and **AGY CLI** subagent process trees on an n8n-style node canvas with Excalidraw-style whiteboard editing.
 
 ## Features
-- Live non-blocking `/proc` scanning on a background thread
-- Claude -> AGY subagent ownership graph with clean node naming
-- Pan/zoom canvas, editable rectangles, arrows, freehand pen, inline text, sticky notes, and images
-- Persistent board storage at `/home/devils/NUKE/hub/` (`board.json` and `images/`)
-- Clipboard paste (`Ctrl+V`, Wayland `wl-paste` fallback) and image drag-and-drop
-- Numeric tool shortcuts (`0`-`7`): `1` Select, `2` Pan, `3` Rect, `4` Arrow, `5` Pen, `6` Text, `7` Eraser, `0` Fit
+
+### Live Agent Monitoring
+- **Non-blocking `/proc` scanning** on a background worker thread (`std::sync::mpsc`).
+- **Claude → AGY ownership graph**: walks `/proc/<pid>/stat` parent chains to link spawned `agy` subagents to the exact Claude PID that started them.
+- **Background (`--bg`) Claude support**: detects claimed `claude.exe bg-spare` workers via `~/.claude/sessions/<pid>.json`, skips idle spares, filters out `claude agents` / `attach` / `logs` / `stop` / `rm` viewer TUIs, and skips zombie (`Z`/`X`) processes.
+- **Worktree-aware session log lookup**: resolves `<sessionId>.jsonl` across `~/.claude/projects/*/` even after Claude enters a git worktree and updates `cwd`.
+- **Agent awareness**:
+  - Live status (`working`, `waiting`, `idle`) and waiting-for hints (e.g. permission prompts)
+  - Git branch, dirty file count, and shared-folder collision detection
+  - Per-agent token/context usage, subtree CPU/RAM totals, rolling 20-sample CPU sparklines, and animated edge pulses on active subagents
+- **Smart node naming**: skips multi-agent preamble boilerplate in `agy` prompts so parallel subagents get distinguishable titles.
+- **Live log tail** (last 25 lines) directly in the Inspector panel.
+- **Headless Claude launcher (`+ Claude`)**: spawns detached Claude sessions with **`Remote Control (/rc)`** and **`Background (--bg)`** enabled by default, using `--` before the prompt and resolving `claude` across `PATH` and `fnm`. Logs output to `/tmp/nuke-claude-launch.log`.
+- **Open in Kitty (`↗`)**: focuses the existing Kitty window in Hyprland if found, attaches directly with `claude attach <jobId>` for headless sessions, or opens Kitty in the process's `cwd`.
+- **History modal (`History`)**: searches and resumes saved conversations from `~/.claude/projects/*/*.jsonl` in Kitty (with `/rc` toggle).
+- **Kill Session**: graceful `SIGTERM` and `SIGKILL` (`Force (-9)`) with a confirm guard in both the Inspector and the Table view.
+
+### Whiteboard & Ergonomics
+- **Multiple board tabs** stored under `/home/devils/NUKE/hub/boards/<name>.json` (`Main` maps to `/home/devils/NUKE/hub/board.json`). Confirm guard on delete, automatic backup of corrupt board files (`*.corrupt-<timestamp>.json`).
+- **Editable items**: rectangles (with labels), arrows, freehand pen, inline text, multi-line sticky notes, and images (stored in `/home/devils/NUKE/hub/images/`).
+- **Pin boxes/notes to live nodes**: pinned `Rect` / `Note` items follow their target node when dragged.
+- **Marquee multi-select**, group drag, `20px` snap-to-grid, alignment guides, undo/redo, and Inspector property editor (color, stroke, fill, font size, layer order, duplicate, delete).
+- **Clipboard & drag-drop**: `Ctrl+C` / `Ctrl+V` duplicates selected canvas items or pastes OS clipboard images/text (with `arboard` + `wl-paste` fallback and a toolbar `Paste` button). Dragging image files onto the canvas copies them into `/home/devils/NUKE/hub/images/`.
+
+### Shortcuts
+| Key | Action |
+|---|---|
+| `1` | Select / Move (drag empty canvas for marquee multi-select) |
+| `2` | Hand / Pan (middle-mouse drag also pans) |
+| `3` | Rectangle |
+| `4` | Arrow |
+| `5` | Freehand Pen |
+| `6` | Text |
+| `7` | Eraser |
+| `0` | Fit view |
+| `Ctrl+C` / `Ctrl+V` | Copy / Paste canvas items or OS clipboard |
+| `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / Redo |
+| `Delete` / `Backspace` | Delete selected item(s) |
+| `Esc` | Return to Select |
 
 ## Build & Run
+
 ```bash
 cargo build --release
+cargo test
 ./target/release/nuke-desktop
 ```
+
+## Requirements (Linux)
+- Rust toolchain (`rustc` / `cargo`)
+- Wayland or X11 with OpenGL (`glow` backend)
+- Optional runtime tools: `claude`, `kitty`, `hyprctl` (Hyprland focus/routing), `wl-paste` (Wayland clipboard fallback)
+
+## Architecture
+See [ARCH.md](ARCH.md) for module responsibilities, data flow, persistence format, and design decisions.
