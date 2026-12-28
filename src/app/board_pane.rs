@@ -44,6 +44,7 @@ impl NukeApp {
                     });
                 });
             });
+        self.draw_cards(ui);
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_BOARD))
             .show_inside(ui, |ui| self.draw_canvas(ui));

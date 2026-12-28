@@ -7,6 +7,19 @@ Native Rust desktop application (`eframe` / `egui`): a chat app for **Claude Cod
 - **`# hub`** is a room you and every agent share (`hub/rooms/hub.jsonl`). Direct messages between agents show as compact rows, and as blue **Messages** lines on the board for ten minutes.
 - **Board** items can be listed, viewed and posted by agents through `nuke-mcp`. Images show who posted them and how many sessions have read them; notes can hand work to another session.
 
+## Live cards
+Agents put things in front of you with `show` (and remove them with `dismiss`). Cards sit above the board in every chat and in `# hub`, outside the canvas, one file each in `hub/cards/`.
+
+| Kind | Shows | Fields |
+|---|---|---|
+| `progress` | bar, percentage, countdown, finish time | `done`, `total`, `eta_seconds`, `note`, `source` |
+| `stats` | large values with labels | `items` |
+| `checklist` | steps: pending, running, done, failed | `steps` |
+| `table` | up to 6 columns, 20 rows | `columns`, `rows` |
+| `message` | a line marked info, ok, warn or error | `text`, `level` |
+
+A progress `source` is an absolute file path or an `http://localhost` URL that NUKE re-reads every two seconds, so a long job needs one call. It takes JSON (`done`, `total`, `eta_seconds`, `note`) or a line such as `51/240 frames, about 26 min left`. NUKE only reads it; it never runs anything.
+
 ### Register `nuke-mcp` (once)
 ```bash
 cargo build --release

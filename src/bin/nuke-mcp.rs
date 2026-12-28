@@ -2,6 +2,7 @@
 
 use base64::Engine;
 use nuke_desktop::board::{self, BoardItem};
+use nuke_desktop::cards::{self, Body, Card, Level, Stat, Step, StepState};
 use nuke_desktop::{inbox, room};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -115,6 +116,106 @@ struct PostArg {
     text: String,
     /// Session the message is meant for. Everyone can still read it.
     to: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct StatArg {
+    label: String,
+    value: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct StepArg {
+    text: String,
+    /// pending (default), running, done or failed
+    state: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ShowArg {
+    /// Your name for this card. Showing the same key again updates it.
+    key: String,
+    title: String,
+    /// progress, stats, checklist, table or message
+    kind: String,
+    /// progress: how much is finished
+    done: Option<f64>,
+    /// progress: how much there is
+    total: Option<f64>,
+    /// progress: seconds left from now; NUKE counts it down
+    eta_seconds: Option<u64>,
+    /// progress: one line of detail
+    note: Option<String>,
+    /// progress: an absolute file path or http://localhost:PORT/ that NUKE re-reads every 2s.
+    /// JSON {done,total,eta_seconds,note}, or text like "51/240 frames, 26 min left"
+    source: Option<String>,
+    /// stats: label and value pairs
+    items: Option<Vec<StatArg>>,
+    /// checklist
+    steps: Option<Vec<StepArg>>,
+    /// table: header cells
+    columns: Option<Vec<String>>,
+    /// table: rows of cells
+    rows: Option<Vec<Vec<String>>>,
+    /// message
+    text: Option<String>,
+    /// message: info (default), ok, warn or error
+    level: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct KeyArg {
+    key: String,
+}
+
+impl ShowArg {
+    fn into_card(self, from: String) -> Result<Card, String> {
+        let body = match self.kind.as_str() {
+            "progress" => Body::Progress {
+                done: self.done,
+                total: self.total,
+                eta_seconds: self.eta_seconds,
+                note: self.note.unwrap_or_default(),
+            },
+            "stats" => Body::Stats {
+                items: self.items.unwrap_or_default().into_iter().map(|s| Stat { label: s.label, value: s.value }).collect(),
+            },
+            "checklist" => {
+                let mut steps = Vec::new();
+                for s in self.steps.unwrap_or_default() {
+                    let state = match s.state.as_deref().unwrap_or("pending") {
+                        "pending" => StepState::Pending,
+                        "running" => StepState::Running,
+                        "done" => StepState::Done,
+                        "failed" => StepState::Failed,
+                        other => return Err(["Unknown step state: ", other].concat()),
+                    };
+                    steps.push(Step { text: s.text, state });
+                }
+                Body::Checklist { steps }
+            }
+            "table" => Body::Table { columns: self.columns.unwrap_or_default(), rows: self.rows.unwrap_or_default() },
+            "message" => Body::Message {
+                level: match self.level.as_deref().unwrap_or("info") {
+                    "info" => Level::Info,
+                    "ok" => Level::Ok,
+                    "warn" => Level::Warn,
+                    "error" => Level::Error,
+                    other => return Err(["Unknown level: ", other].concat()),
+                },
+                text: self.text.unwrap_or_default(),
+            },
+            other => return Err(["Unknown kind: ", other, ". Use progress, stats, checklist, table or message."].concat()),
+        };
+        Ok(Card {
+            from,
+            key: self.key,
+            title: self.title,
+            updated: chrono::Local::now().timestamp(),
+            source: self.source,
+            body,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -259,6 +360,27 @@ impl Hub {
         match posted {
             Ok(()) => text(format!("Posted {id} to {name}")),
             Err(e) => fail(e),
+        }
+    }
+
+    #[tool(description = "Show the person a live card in NUKE, above the board. Use it for anything they want to watch or glance at: \
+        a render or build ETA (kind progress), key numbers (stats), the steps of a task (checklist), a small comparison (table), \
+        or something that needs their attention (message). Call again with the same key to update it. For long jobs give progress a \
+        `source` file or localhost URL once, so you do not have to keep calling.")]
+    fn show(&self, Parameters(a): Parameters<ShowArg>) -> CallToolResult {
+        let put = a.into_card((self.who)()).and_then(|card| cards::put_in(&board::hub_dir(), &card));
+        match put {
+            Ok(()) => text("Shown. Use dismiss with the same key when it no longer matters."),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(description = "Remove a card you showed.")]
+    fn dismiss(&self, Parameters(a): Parameters<KeyArg>) -> CallToolResult {
+        if cards::remove_in(&board::hub_dir(), &cards::id_of(&(self.who)(), &a.key)) {
+            text("Removed.")
+        } else {
+            fail("You have no card with that key.")
         }
     }
 

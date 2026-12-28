@@ -1,5 +1,6 @@
 mod board_io;
 mod board_pane;
+mod cards_view;
 mod chat_view;
 mod room_view;
 mod icons;
@@ -362,6 +363,10 @@ pub struct NukeApp {
     followed: Vec<std::path::PathBuf>,
     /// Board lines show messages between agents instead of process ownership.
     message_lines: bool,
+    // Live cards above the board (see `cards_view`).
+    cards: Vec<cards_view::Shown>,
+    cards_tx: Sender<String>,
+    cards_rx: Receiver<Vec<cards_view::Shown>>,
     /// What the last live launch has to say.
     launch_rx: Option<Receiver<String>>,
 
@@ -449,6 +454,8 @@ impl NukeApp {
         let ctx_board = cc.egui_ctx.clone();
         let (board_tx, board_rx) = board_io::spawn(move || ctx_board.request_repaint());
         let _ = board_tx.send(board_io::Command::Watch("Main".to_string()));
+        let ctx_cards = cc.egui_ctx.clone();
+        let (cards_tx, cards_rx) = cards_view::spawn(move || ctx_cards.request_repaint());
         let ctx_chat = cc.egui_ctx.clone();
         let (chat_tx, chat_rx) = chat::spawn_reader(move || ctx_chat.request_repaint());
 
@@ -500,6 +507,9 @@ impl NukeApp {
             relays: HashMap::new(),
             followed: Vec::new(),
             message_lines: false,
+            cards: Vec::new(),
+            cards_tx,
+            cards_rx,
             launch_rx: None,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
@@ -3567,6 +3577,7 @@ impl eframe::App for NukeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
         self.poll_board();
+        self.poll_cards();
         self.poll_launch();
         self.sync_chat();
         let focused = ctx.input(|i| i.focused);
@@ -4549,6 +4560,9 @@ mod tests {
             relays: HashMap::new(),
             followed: Vec::new(),
             message_lines: false,
+            cards: Vec::new(),
+            cards_tx: mpsc::channel().0,
+            cards_rx: mpsc::channel().1,
             launch_rx: None,
             chat_truncated: false,
             pan: Vec2::new(80.0, 80.0),
