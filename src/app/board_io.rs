@@ -1,7 +1,7 @@
 //! Board saves and outside changes. The worker thread does the locked merge so the UI
 //! never waits on the lock; switching boards and quitting flush directly.
 
-use super::NukeApp;
+use super::{DragMode, NukeApp};
 use crate::board::{self, BoardItem};
 use nuke_desktop::inbox;
 use nuke_desktop::room::{self, Kind, Record};
@@ -160,11 +160,18 @@ impl NukeApp {
         }
     }
 
-    /// Folds what others changed into the live board and into every undo step, so undo
-    /// never removes an agent's post.
+    /// Folds what others changed into the live board and into every snapshot that can
+    /// become it again (undo, redo, a drag or property edit in progress), so none of them
+    /// removes an agent's post.
     pub(super) fn apply_synced(&mut self, sent: &[BoardItem], merged: Vec<BoardItem>) {
         self.items = board::merge(sent, &self.items, &merged);
-        for snapshot in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
+        let dragged = match &mut self.drag {
+            Some(DragMode::Items { orig_snapshot, .. } | DragMode::Handle { orig_snapshot, .. }) => Some(orig_snapshot),
+            _ => None,
+        };
+        let edited = self.inspector_undo.pending.as_mut().map(|p| &mut p.snapshot);
+        let history = self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut());
+        for snapshot in history.chain(dragged).chain(edited) {
             *snapshot = board::merge(sent, snapshot, &merged);
         }
         self.base_items = merged;

@@ -33,7 +33,7 @@
 - The app remembers the board as last agreed with disk (`base_items`). A save merges `(base, mine, disk)` by item id: a change on one side wins, mine wins when both changed (`used_by` is united), deletions stay deleted. The same merge is applied to every undo and redo snapshot, so undo never removes an agent's post.
 - The saver thread watches file times and merges outside changes. One save is in flight at a time. Switching boards, renaming and quitting save directly.
 - A session is **Live** when its `claude` command line loads `server:nuke` and its `nuke-mcp` has made its inbox folder.
-- `nuke-mcp` negotiates a protocol version no newer than `2025-11-25`: Claude Code does not register a channel on `2026-07-28`.
+- `nuke-mcp` negotiates a protocol version no newer than `2025-06-18` (what was tried with a real session): Claude Code does not register a channel on `2026-07-28`.
 - It signs posts with the name in `~/.claude/sessions/<parent pid>.json`, else the working folder's name.
 
 ## Data Flow

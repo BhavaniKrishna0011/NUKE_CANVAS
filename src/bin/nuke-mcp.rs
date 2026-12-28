@@ -298,7 +298,7 @@ impl ServerHandler for Hub {
 
     // Claude Code does not register a channel server that negotiates 2026-07-28.
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Owned(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25).to_vec())
+        Cow::Owned(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_06_18).to_vec())
     }
 }
 

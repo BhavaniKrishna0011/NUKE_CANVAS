@@ -3084,7 +3084,7 @@ impl NukeApp {
                         Pos2::new(sr.left() + 8.0 * self.zoom, sr.top() + 6.0 * self.zoom),
                         Align2::LEFT_TOP,
                         label,
-                        FontId::proportional((12.5 * self.zoom).max(8.0)),
+                        FontId::proportional((12.5 * self.zoom).max(12.0)),
                         c,
                     );
                 }
@@ -3125,7 +3125,7 @@ impl NukeApp {
                     sp,
                     Align2::LEFT_TOP,
                     text,
-                    FontId::proportional((*font_size * self.zoom).max(8.0)),
+                    FontId::proportional((*font_size * self.zoom).max(12.0)),
                     c,
                 );
             }
@@ -3159,7 +3159,7 @@ impl NukeApp {
                 }
                 let g = painter.layout(
                     text.clone(),
-                    FontId::proportional((*font_size * self.zoom).max(8.0)),
+                    FontId::proportional((*font_size * self.zoom).max(12.0)),
                     TEXT,
                     (*w - 18.0) * self.zoom,
                 );
@@ -4422,11 +4422,8 @@ mod tests {
         assert_eq!(fmt_tokens_commas(142_350), "142,350");
     }
 
-    #[test]
-    fn initial_fit_waits_for_first_scan_accounts_for_inspector_and_runs_once() {
-        let (req_tx, _req_rx) = mpsc::channel::<()>();
-        let (res_tx, res_rx) = mpsc::channel::<SystemState>();
-        let mut app = NukeApp {
+    fn test_app(req_tx: Sender<()>, res_rx: Receiver<SystemState>) -> NukeApp {
+        NukeApp {
             state: SystemState {
                 hostname: "scanning…".to_string(),
                 ..Default::default()
@@ -4521,7 +4518,51 @@ mod tests {
             role_filter: 0,
             sort_col: SortCol::Cpu,
             sort_desc: true,
+        }
+    }
+
+    #[test]
+    fn an_outside_post_survives_undo_and_a_drag_in_progress() {
+        let note = |id: &str| BoardItem::Note {
+            id: id.into(),
+            x: 0.0,
+            y: 0.0,
+            w: 220.0,
+            text: id.into(),
+            color: "#9aa0a6".into(),
+            font_size: 13.0,
+            pinned_node: None,
+            author: None,
+            to: None,
         };
+        let ids = |items: &[BoardItem]| items.iter().map(|i| i.id().to_string()).collect::<Vec<_>>();
+        let mut app = test_app(mpsc::channel().0, mpsc::channel().1);
+        app.items = vec![note("a")];
+        app.base_items = app.items.clone();
+        app.push_undo();
+        app.items.push(note("mine"));
+        app.base_items = app.items.clone();
+        app.drag = Some(DragMode::Items {
+            ids: vec!["a".into()],
+            start_world: Pos2::ZERO,
+            orig_snapshot: app.items.clone(),
+            last_world: Pos2::ZERO,
+        });
+
+        let sent = app.items.clone();
+        app.apply_synced(&sent, vec![note("a"), note("mine"), note("agent")]);
+
+        let Some(DragMode::Items { orig_snapshot, .. }) = &app.drag else { panic!() };
+        assert_eq!(ids(orig_snapshot), ["a", "mine", "agent"]);
+        app.undo();
+        assert_eq!(ids(&app.items), ["a", "agent"]);
+    }
+
+    #[test]
+    fn initial_fit_waits_for_first_scan_accounts_for_inspector_and_runs_once() {
+        let (req_tx, _req_rx) = mpsc::channel::<()>();
+        let (res_tx, res_rx) = mpsc::channel::<SystemState>();
+        let mut app = test_app(req_tx, res_rx);
         app.rebuild_graph();
         app.auto_layout(true);
 
