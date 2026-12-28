@@ -1,3 +1,4 @@
+mod board_io;
 mod board_pane;
 mod chat_view;
 mod icons;
@@ -335,6 +336,14 @@ pub struct NukeApp {
     chat_turns: std::sync::Arc<Vec<chat::Turn>>,
     chat_truncated: bool,
 
+    // The board as last agreed with disk, and the saver thread (see `board_io`).
+    base_items: Vec<BoardItem>,
+    board_tx: Sender<board_io::Command>,
+    board_rx: Receiver<board_io::Reply>,
+    board_gen: u64,
+    board_busy: bool,
+    board_again: bool,
+
     // Canvas camera
     pan: Vec2,
     zoom: f32,
@@ -416,6 +425,9 @@ impl NukeApp {
             }
         });
 
+        let ctx_board = cc.egui_ctx.clone();
+        let (board_tx, board_rx) = board_io::spawn(move || ctx_board.request_repaint());
+        let _ = board_tx.send(board_io::Command::Watch("Main".to_string()));
         let ctx_chat = cc.egui_ctx.clone();
         let (chat_tx, chat_rx) = chat::spawn_reader(move || ctx_chat.request_repaint());
 
@@ -451,6 +463,12 @@ impl NukeApp {
             chat_path: None,
             chat_turns: Default::default(),
             chat_truncated: false,
+            base_items: items.clone(),
+            board_tx,
+            board_rx,
+            board_gen: 0,
+            board_busy: false,
+            board_again: false,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
             initialized_fit: false,
@@ -632,10 +650,6 @@ impl NukeApp {
         }
     }
 
-    fn save_board(&self) {
-        board::save_board_named(&self.active_board, &self.items);
-    }
-
     fn switch_board(&mut self, name: &str) {
         self.switch_board_inner(name, true);
     }
@@ -645,10 +659,10 @@ impl NukeApp {
             return;
         }
         if save_current {
-            self.save_board();
+            self.flush_board();
         }
         self.active_board = name.to_string();
-        self.items = board::load_board_named(name);
+        self.adopt_board(board::load_board_named(name));
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.inspector_undo = InspectorUndoTracker::default();
@@ -665,7 +679,7 @@ impl NukeApp {
             n += 1;
             name = format!("Board {n}");
         }
-        board::save_board_named(&name, &[]);
+        board::create_board(&name);
         self.boards = board::list_boards();
         self.switch_board(&name);
     }
@@ -1031,7 +1045,9 @@ impl NukeApp {
                         y: (origin.y - h * 0.5).round(),
                         w: w.round(),
                         h: h.round(),
-                    });
+                                        author: Some("you".into()),
+                                        used_by: Vec::new(),
+                                    });
                     self.selection = Some(Selection::Item(id));
                     self.save_board();
                     self.toast(format!("Saved {fname}"));
@@ -1061,7 +1077,9 @@ impl NukeApp {
                             y: (origin.y - h * 0.5).round(),
                             w: w.round(),
                             h: h.round(),
-                        });
+                                            author: Some("you".into()),
+                                            used_by: Vec::new(),
+                                        });
                         self.selection = Some(Selection::Item(id));
                         self.save_board();
                         self.toast(format!("Saved {fname}"));
@@ -1098,7 +1116,9 @@ impl NukeApp {
                 color: self.color_hex.clone(),
                 font_size: 13.0,
                 pinned_node: None,
-            });
+                                author: Some("you".into()),
+                                to: None,
+                            });
             self.selection = Some(Selection::Item(id));
             self.save_board();
             self.toast("Pasted note saved");
@@ -1130,7 +1150,9 @@ impl NukeApp {
                         y: (origin.y - h * 0.5 + idx as f32 * 24.0).round(),
                         w: w.round(),
                         h: h.round(),
-                    });
+                                        author: Some("you".into()),
+                                        used_by: Vec::new(),
+                                    });
                     self.selection = Some(Selection::Item(id));
                     self.save_board();
                     self.toast(format!("Saved {fname}"));
@@ -1638,7 +1660,10 @@ impl NukeApp {
     fn draw_inspector(&mut self, ctx: &egui::Context) {
         self.flush_inspector_undo_if_stale();
         if self.show_item_props && self.board_visible() {
-            if let Some(Selection::Item(iid)) = self.selection.clone() {
+            let selected = self.selection.clone().filter(|s| {
+                matches!(s, Selection::Item(id) if self.items.iter().any(|i| i.id() == id))
+            });
+            if let Some(Selection::Item(iid)) = selected {
                 let mut open = true;
                 egui::Window::new("Item properties")
                     .id(egui::Id::new("item_props"))
@@ -2447,7 +2472,9 @@ impl NukeApp {
                         color: self.color_hex.clone(),
                         font_size: 13.5,
                         pinned_node: None,
-                    });
+                                        author: Some("you".into()),
+                                        to: None,
+                                    });
                     self.selection = Some(Selection::Item(id.clone()));
                     self.inline_edit = Some(InlineEdit {
                         item_id: id,
@@ -3385,8 +3412,13 @@ impl NukeApp {
 }
 
 impl eframe::App for NukeApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_board();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
+        self.poll_board();
         self.sync_chat();
         let focused = ctx.input(|i| i.focused);
         if self.refresh_secs > 0 && self.last_refresh.elapsed() >= Duration::from_secs(self.refresh_secs) {
@@ -4338,6 +4370,12 @@ mod tests {
             chat_rx: mpsc::channel().1,
             chat_path: None,
             chat_turns: Default::default(),
+            base_items: Vec::new(),
+            board_tx: mpsc::channel().0,
+            board_rx: mpsc::channel().1,
+            board_gen: 0,
+            board_busy: false,
+            board_again: false,
             chat_truncated: false,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,

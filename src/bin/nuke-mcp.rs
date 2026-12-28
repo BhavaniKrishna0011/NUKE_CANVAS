@@ -1,0 +1,301 @@
+//! MCP server giving Claude sessions the board and the room. One per session, over stdio.
+
+use base64::Engine;
+use nuke_desktop::board::{self, BoardItem};
+use nuke_desktop::room;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock, ProtocolVersion, ServerCapabilities, ServerConfig};
+use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt};
+use serde::Deserialize;
+use std::borrow::Cow;
+use std::io::Cursor;
+use std::path::Path;
+
+const NOTE_W: f32 = 220.0;
+/// Larger images are scaled down before being sent to the model.
+const MAX_SIDE: u32 = 1568;
+
+/// The calling session's name, from the record Claude Code keeps for our parent process.
+fn caller() -> String {
+    let ppid = std::os::unix::process::parent_id();
+    let meta = dirs::home_dir()
+        .and_then(|h| std::fs::read_to_string(h.join(format!(".claude/sessions/{ppid}.json"))).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let field = |k: &str| {
+        let v = meta.as_ref()?.get(k)?.as_str()?;
+        (!v.is_empty()).then(|| v.to_string())
+    };
+    field("name")
+        .or_else(|| field("cwd").and_then(|c| Some(Path::new(&c).file_name()?.to_string_lossy().into_owned())))
+        .unwrap_or_else(|| format!("agent-{ppid}"))
+}
+
+fn text(s: impl Into<String>) -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(s)])
+}
+
+fn fail(s: impl Into<String>) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(s)])
+}
+
+/// Where a new item goes when no position is given: under everything, at the left edge.
+fn below(items: &[BoardItem]) -> (f32, f32) {
+    let corners: Vec<(f32, f32)> = items
+        .iter()
+        .filter_map(|it| match it {
+            BoardItem::Rect { x1, y2, .. } => Some((*x1, *y2)),
+            BoardItem::Arrow { x1, y1, x2, y2, .. } => Some((x1.min(*x2), y1.max(*y2))),
+            BoardItem::Pen { pts, .. } => pts.iter().map(|p| (p[0], p[1])).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))),
+            BoardItem::Text { x, y, .. } => Some((*x, y + 24.0)),
+            BoardItem::Note { x, y, .. } => Some((*x, y + 120.0)),
+            BoardItem::Image { x, y, h, .. } => Some((*x, y + h)),
+        })
+        .collect();
+    let left = corners.iter().map(|c| c.0).reduce(f32::min);
+    let bottom = corners.iter().map(|c| c.1).reduce(f32::max);
+    match (left, bottom) {
+        (Some(x), Some(y)) => (x, y + 40.0),
+        _ => (80.0, 80.0),
+    }
+}
+
+fn label_of(item: &BoardItem) -> String {
+    match item {
+        BoardItem::Rect { label, .. } => label.clone(),
+        BoardItem::Text { text, .. } | BoardItem::Note { text, .. } => text.clone(),
+        BoardItem::Image { filename, .. } => filename.clone(),
+        _ => String::new(),
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BoardArg {
+    /// Board name. Defaults to Main.
+    board: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct IdArg {
+    /// Item id from board_list.
+    id: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct NoteArg {
+    text: String,
+    /// Session the note hands work to.
+    to: Option<String>,
+    x: Option<f32>,
+    y: Option<f32>,
+    /// Board name. Defaults to Main.
+    board: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ImageArg {
+    /// Absolute path of an image file.
+    path: String,
+    caption: Option<String>,
+    /// Board name. Defaults to Main.
+    board: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SinceArg {
+    /// Return only messages after this message id.
+    since: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PostArg {
+    text: String,
+    /// Session the message is meant for. Everyone can still read it.
+    to: Option<String>,
+}
+
+#[derive(Clone)]
+struct Hub {
+    who: fn() -> String,
+}
+
+#[tool_router]
+impl Hub {
+    #[tool(description = "List what is on a NUKE board: id, kind, label, author and, for images, the file path.")]
+    fn board_list(&self, Parameters(a): Parameters<BoardArg>) -> CallToolResult {
+        let name = a.board.unwrap_or_else(|| "Main".into());
+        let boards = board::list_boards();
+        if !boards.contains(&name) {
+            return fail(format!("There is no board called {name}. Boards: {}", boards.join(", ")));
+        }
+        let rows: Vec<serde_json::Value> = board::load_board_named(&name)
+            .iter()
+            .map(|it| {
+                let (author, to) = match it {
+                    BoardItem::Note { author, to, .. } => (author.clone(), to.clone()),
+                    BoardItem::Image { author, .. } => (author.clone(), None),
+                    _ => (None, None),
+                };
+                serde_json::json!({
+                    "id": it.id(),
+                    "kind": it.kind_label(),
+                    "label": label_of(it),
+                    "author": author,
+                    "to": to,
+                    "path": it.resolved_image_path(),
+                })
+            })
+            .collect();
+        text(serde_json::json!({ "board": name, "boards": boards, "items": rows }).to_string())
+    }
+
+    #[tool(description = "Look at an image on a NUKE board. Marks you as having used it.")]
+    fn board_get_image(&self, Parameters(a): Parameters<IdArg>) -> CallToolResult {
+        let found = board::list_boards().into_iter().find_map(|name| {
+            let item = board::load_board_named(&name).into_iter().find(|i| i.id() == a.id)?;
+            Some((name, item.resolved_image_path()?))
+        });
+        let Some((name, path)) = found else {
+            return fail(format!("No image with id {} on any board.", a.id));
+        };
+        let img = match image::open(&path) {
+            Ok(img) => img,
+            Err(e) => return fail(format!("Cannot read {}: {e}", path.display())),
+        };
+        let img = if img.width().max(img.height()) > MAX_SIDE {
+            img.thumbnail(MAX_SIDE, MAX_SIDE)
+        } else {
+            img
+        };
+        let mut png = Cursor::new(Vec::new());
+        if let Err(e) = img.write_to(&mut png, image::ImageFormat::Png) {
+            return fail(format!("Cannot encode the image: {e}"));
+        }
+        let who = (self.who)();
+        let marked = board::update_board_in(&board::hub_dir(), &name, |items| {
+            if let Some(BoardItem::Image { used_by, .. }) = items.iter_mut().find(|i| i.id() == a.id) {
+                if !used_by.contains(&who) {
+                    used_by.push(who.clone());
+                }
+            }
+        });
+        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let note = match marked {
+            Ok(()) => path.display().to_string(),
+            Err(e) => format!("{} (could not mark it as used: {e})", path.display()),
+        };
+        CallToolResult::success(vec![ContentBlock::image(data, "image/png"), ContentBlock::text(note)])
+    }
+
+    #[tool(description = "Put a note on a NUKE board, optionally as a handoff to another session.")]
+    fn board_post_note(&self, Parameters(a): Parameters<NoteArg>) -> CallToolResult {
+        if a.text.trim().is_empty() {
+            return fail("The note is empty.");
+        }
+        let name = a.board.unwrap_or_else(|| "Main".into());
+        let id = board::new_id("note");
+        let (who, item_id) = ((self.who)(), id.clone());
+        let posted = board::update_board_in(&board::hub_dir(), &name, move |items| {
+            let (x, y) = below(items);
+            items.push(BoardItem::Note {
+                id: item_id,
+                x: a.x.unwrap_or(x),
+                y: a.y.unwrap_or(y),
+                w: NOTE_W,
+                text: a.text,
+                color: "#e0af68".into(),
+                font_size: 13.0,
+                pinned_node: None,
+                author: Some(who),
+                to: a.to,
+            });
+        });
+        match posted {
+            Ok(()) => text(format!("Posted {id} to {name}")),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(description = "Put an image file on a NUKE board so every agent can see it.")]
+    fn board_post_image(&self, Parameters(a): Parameters<ImageArg>) -> CallToolResult {
+        let name = a.board.unwrap_or_else(|| "Main".into());
+        if !board::list_boards().contains(&name) {
+            return fail(format!("There is no board called {name}"));
+        }
+        let (filename, url, w, h) = match board::copy_image_to_hub(Path::new(&a.path)) {
+            Ok(copied) => copied,
+            Err(e) => return fail(format!("Cannot post {}: {e}", a.path)),
+        };
+        let scale = (320.0 / w.max(h) as f32).min(1.0);
+        let id = board::new_id("img");
+        let (who, item_id) = ((self.who)(), id.clone());
+        let posted = board::update_board_in(&board::hub_dir(), &name, move |items| {
+            let (x, y) = below(items);
+            items.push(BoardItem::Image {
+                id: item_id,
+                url,
+                filename,
+                x,
+                y,
+                w: w as f32 * scale,
+                h: h as f32 * scale,
+                author: Some(who.clone()),
+                used_by: Vec::new(),
+            });
+            if let Some(caption) = a.caption.filter(|c| !c.trim().is_empty()) {
+                items.push(BoardItem::Text {
+                    id: board::new_id("txt"),
+                    x,
+                    y: y + h as f32 * scale + 8.0,
+                    text: caption,
+                    color: "#9aa0a6".into(),
+                    font_size: 13.0,
+                });
+            }
+        });
+        match posted {
+            Ok(()) => text(format!("Posted {id} to {name}")),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(description = "Read the shared NUKE room.")]
+    fn room_read(&self, Parameters(a): Parameters<SinceArg>) -> CallToolResult {
+        let records = room::read_in(&board::hub_dir(), a.since.as_deref());
+        // The newest 100 are enough to catch up.
+        let start = records.len().saturating_sub(100);
+        match serde_json::to_string(&records[start..]) {
+            Ok(json) => text(json),
+            Err(e) => fail(e.to_string()),
+        }
+    }
+
+    #[tool(description = "Say something in the shared NUKE room. Every agent and the person can read it.")]
+    fn room_post(&self, Parameters(a): Parameters<PostArg>) -> CallToolResult {
+        match room::post_in(&board::hub_dir(), &(self.who)(), a.to, room::Kind::Text, &a.text, None) {
+            Ok(r) => text(format!("Sent {}", r.id)),
+            Err(e) => fail(e),
+        }
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for Hub {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_protocol_version(ProtocolVersion::V_2025_06_18)
+            .with_instructions("NUKE's shared board and room. Other agents and the person read what you post.")
+    }
+
+    // Claude Code does not register a channel server that negotiates 2026-07-28.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Owned(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25).to_vec())
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    board::ensure_hub();
+    let service = Hub { who: caller }.serve(rmcp::transport::stdio()).await?;
+    service.waiting().await?;
+    Ok(())
+}

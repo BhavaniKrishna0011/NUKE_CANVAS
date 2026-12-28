@@ -1,5 +1,5 @@
 mod app;
-mod board;
+use nuke_desktop::board;
 mod chat;
 mod proc_scan;
 mod theme;

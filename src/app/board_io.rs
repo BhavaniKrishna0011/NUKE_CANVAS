@@ -1,0 +1,126 @@
+//! Board saves and outside changes. The worker thread does the locked merge so the UI
+//! never waits on the lock; switching boards and quitting flush directly.
+
+use super::NukeApp;
+use crate::board::{self, BoardItem};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+pub enum Command {
+    Sync { gen: u64, name: String, base: Vec<BoardItem>, mine: Vec<BoardItem> },
+    Watch(String),
+}
+
+pub enum Reply {
+    Synced { gen: u64, sent: Vec<BoardItem>, merged: Option<Vec<BoardItem>> },
+    Changed,
+}
+
+pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Reply>) {
+    let (tx, rx) = mpsc::channel::<Command>();
+    let (out_tx, out_rx) = mpsc::channel::<Reply>();
+    thread::spawn(move || {
+        let dir = board::hub_dir();
+        let mut watched = String::new();
+        let mut seen = None;
+        loop {
+            let reply = match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Command::Watch(name)) => {
+                    seen = board::modified_in(&dir, &name);
+                    watched = name;
+                    continue;
+                }
+                Ok(Command::Sync { gen, name, base, mine }) => {
+                    let merged = board::sync_board_in(&dir, &name, &base, &mine);
+                    seen = board::modified_in(&dir, &name);
+                    watched = name;
+                    Reply::Synced { gen, sent: mine, merged }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let now = board::modified_in(&dir, &watched);
+                    if now == seen {
+                        continue;
+                    }
+                    seen = now;
+                    Reply::Changed
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            if out_tx.send(reply).is_err() {
+                return;
+            }
+            wake();
+        }
+    });
+    (tx, out_rx)
+}
+
+impl NukeApp {
+    /// Saves without blocking. One save is in flight at a time so `base_items` is never stale.
+    pub(super) fn save_board(&mut self) {
+        if self.board_busy {
+            self.board_again = true;
+            return;
+        }
+        self.board_busy = true;
+        let _ = self.board_tx.send(Command::Sync {
+            gen: self.board_gen,
+            name: self.active_board.clone(),
+            base: self.base_items.clone(),
+            mine: self.items.clone(),
+        });
+    }
+
+    /// Saves on this thread, before leaving a board or quitting.
+    pub(super) fn flush_board(&mut self) {
+        if self.items == self.base_items {
+            return;
+        }
+        let dir = board::hub_dir();
+        if let Some(merged) = board::sync_board_in(&dir, &self.active_board, &self.base_items, &self.items) {
+            self.items = merged.clone();
+            self.base_items = merged;
+        }
+    }
+
+    /// Makes a freshly loaded board the current one.
+    pub(super) fn adopt_board(&mut self, items: Vec<BoardItem>) {
+        self.base_items = items.clone();
+        self.items = items;
+        self.board_gen += 1;
+        self.board_busy = false;
+        self.board_again = false;
+        let _ = self.board_tx.send(Command::Watch(self.active_board.clone()));
+    }
+
+    pub(super) fn poll_board(&mut self) {
+        while let Ok(reply) = self.board_rx.try_recv() {
+            match reply {
+                Reply::Changed => self.save_board(),
+                Reply::Synced { gen, sent, merged } => {
+                    if gen != self.board_gen {
+                        continue;
+                    }
+                    self.board_busy = false;
+                    if let Some(merged) = merged {
+                        self.apply_synced(&sent, merged);
+                    }
+                    if std::mem::take(&mut self.board_again) {
+                        self.save_board();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Folds what others changed into the live board and into every undo step, so undo
+    /// never removes an agent's post.
+    pub(super) fn apply_synced(&mut self, sent: &[BoardItem], merged: Vec<BoardItem>) {
+        self.items = board::merge(sent, &self.items, &merged);
+        for snapshot in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
+            *snapshot = board::merge(sent, snapshot, &merged);
+        }
+        self.base_items = merged;
+    }
+}

@@ -1,5 +1,6 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -71,6 +72,12 @@ pub enum BoardItem {
         font_size: f32,
         #[serde(default)]
         pinned_node: Option<String>,
+        /// Session name, or "you".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+        /// Who a handoff note is for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
     },
     Image {
         id: String,
@@ -81,6 +88,11 @@ pub enum BoardItem {
         y: f32,
         w: f32,
         h: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+        /// Sessions that have read this image.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        used_by: Vec<String>,
     },
 }
 
@@ -220,8 +232,9 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}-{nanos:x}")
 }
 
+/// `NUKE_HUB_DIR` points tests and trial runs away from the real boards.
 pub fn hub_dir() -> PathBuf {
-    PathBuf::from(HUB_DIR)
+    std::env::var_os("NUKE_HUB_DIR").map_or_else(|| PathBuf::from(HUB_DIR), PathBuf::from)
 }
 
 pub fn images_dir() -> PathBuf {
@@ -342,19 +355,123 @@ fn load_board_named_in(base: &Path, name: &str) -> Vec<BoardItem> {
     }
 }
 
-pub fn save_board_named(name: &str, items: &[BoardItem]) {
-    save_board_named_in(&hub_dir(), name, items);
+/// Held around every read-modify-write of hub files, by the app and by `nuke-mcp`.
+pub struct HubLock(#[allow(dead_code)] fs::File);
+
+pub fn lock_in(base: &Path) -> std::io::Result<HubLock> {
+    fs::create_dir_all(base)?;
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(base.join(".lock"))?;
+    f.lock()?;
+    Ok(HubLock(f))
 }
 
-fn save_board_named_in(base: &Path, name: &str, items: &[BoardItem]) {
-    ensure_hub_in(base);
-    let Ok(json) = serde_json::to_string_pretty(items) else {
-        return;
+/// `None` when the file is missing or unreadable, which is different from an empty board.
+fn read_board(path: &Path) -> Option<Vec<BoardItem>> {
+    let mut items: Vec<BoardItem> = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    items.iter_mut().for_each(BoardItem::normalize);
+    Some(items)
+}
+
+/// Atomic tmp+rename. The caller holds the lock.
+fn write_board(path: &Path, items: &[BoardItem]) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(items)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json)?;
+    fs::rename(tmp, path)
+}
+
+/// Three-way merge by id. `base` is what both sides last agreed on; a change on one side
+/// only wins, and where both changed `mine` wins.
+pub fn merge(base: &[BoardItem], mine: &[BoardItem], theirs: &[BoardItem]) -> Vec<BoardItem> {
+    let by_id = |list: &[BoardItem]| -> HashMap<String, BoardItem> {
+        list.iter().map(|i| (i.id().to_string(), i.clone())).collect()
     };
-    let dst = board_path_for_in(base, name);
-    let tmp = dst.with_extension("json.tmp");
-    if fs::write(&tmp, json).is_ok() {
-        let _ = fs::rename(&tmp, dst);
+    let (base, their_map, my_map) = (by_id(base), by_id(theirs), by_id(mine));
+    let mut out = Vec::with_capacity(mine.len());
+    for m in mine {
+        let b = base.get(m.id());
+        match their_map.get(m.id()) {
+            // Removed on disk: keep it only if I added or changed it since.
+            None => {
+                if b != Some(m) {
+                    out.push(m.clone());
+                }
+            }
+            Some(t) if b == Some(m) => out.push(t.clone()),
+            Some(t) => {
+                let mut m = m.clone();
+                if let (BoardItem::Image { used_by, .. }, BoardItem::Image { used_by: theirs, .. }) = (&mut m, t) {
+                    for who in theirs {
+                        if !used_by.contains(who) {
+                            used_by.push(who.clone());
+                        }
+                    }
+                }
+                out.push(m);
+            }
+        }
+    }
+    // Added on disk. Anything in `base` but not in `mine` was deleted by me and stays so.
+    out.extend(theirs.iter().filter(|t| !base.contains_key(t.id()) && !my_map.contains_key(t.id())).cloned());
+    out
+}
+
+/// Merges `mine` with whatever is on disk and writes the result. Returns the new contents,
+/// or `None` if nothing could be saved.
+pub fn sync_board_in(base_dir: &Path, name: &str, base: &[BoardItem], mine: &[BoardItem]) -> Option<Vec<BoardItem>> {
+    let _lock = lock_in(base_dir).ok()?;
+    ensure_hub_in(base_dir);
+    let path = board_path_for_in(base_dir, name);
+    let disk = read_board(&path);
+    if disk.is_none() {
+        // Deleted or renamed by someone else: do not bring it back.
+        if !path.exists() && name != "Main" {
+            return None;
+        }
+        // Unreadable: keep a copy before writing over it.
+        if fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+            let ts = Local::now().format("%Y%m%d-%H%M%S");
+            let _ = fs::copy(&path, path.with_extension(format!("corrupt-{ts}.bak")));
+        }
+    }
+    let merged = merge(base, mine, disk.as_deref().unwrap_or(base));
+    if disk.as_ref() != Some(&merged) {
+        write_board(&path, &merged).ok()?;
+    }
+    Some(merged)
+}
+
+/// Locked read-modify-write of one board, for writers that hold no state of their own.
+pub fn update_board_in<R>(
+    base_dir: &Path,
+    name: &str,
+    edit: impl FnOnce(&mut Vec<BoardItem>) -> R,
+) -> Result<R, String> {
+    let _lock = lock_in(base_dir).map_err(|e| e.to_string())?;
+    ensure_hub_in(base_dir);
+    let path = board_path_for_in(base_dir, name);
+    if !path.exists() {
+        return Err(format!("There is no board called {name}"));
+    }
+    let mut items = read_board(&path).ok_or_else(|| format!("Board {name} cannot be read"))?;
+    let out = edit(&mut items);
+    write_board(&path, &items).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// When the board file last changed.
+pub fn modified_in(base_dir: &Path, name: &str) -> Option<SystemTime> {
+    fs::metadata(board_path_for_in(base_dir, name)).and_then(|m| m.modified()).ok()
+}
+
+/// A new, empty board. Never overwrites one that exists.
+pub fn create_board(name: &str) {
+    let base = hub_dir();
+    let Ok(_lock) = lock_in(&base) else { return };
+    ensure_hub_in(&base);
+    let path = board_path_for_in(&base, name);
+    if !path.exists() {
+        let _ = write_board(&path, &[]);
     }
 }
 
@@ -370,6 +487,7 @@ fn rename_board_in(base: &Path, old: &str, new: &str) -> Result<String, String> 
     if clean == "Main" {
         return Err("Reserved name".to_string());
     }
+    let _lock = lock_in(base).map_err(|e| e.to_string())?;
     let src = board_path_for_in(base, old);
     let dst = board_path_for_in(base, &clean);
     if dst.exists() {
@@ -387,6 +505,7 @@ fn delete_board_in(base: &Path, name: &str) -> Result<(), String> {
     if name == "Main" {
         return Err("Cannot delete Main board".to_string());
     }
+    let _lock = lock_in(base).map_err(|e| e.to_string())?;
     let src = board_path_for_in(base, name);
     if !src.exists() {
         return Err("Board file does not exist".to_string());
@@ -402,16 +521,6 @@ fn delete_board_in(base: &Path, name: &str) -> Result<(), String> {
         suffix += 1;
     }
     fs::rename(&src, &dst).map_err(|e| e.to_string())
-}
-
-#[allow(dead_code)]
-pub fn load_board() -> Vec<BoardItem> {
-    load_board_named("Main")
-}
-
-#[allow(dead_code)]
-pub fn save_board(items: &[BoardItem]) {
-    save_board_named("Main", items);
 }
 
 pub fn save_rgba_image(width: usize, height: usize, rgba: &[u8]) -> Result<(String, String), String> {
@@ -456,6 +565,11 @@ pub fn copy_image_to_hub(src: &Path) -> Result<(String, String, u32, u32), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn save_board_named_in(base: &Path, name: &str, items: &[BoardItem]) {
+        ensure_hub_in(base);
+        write_board(&board_path_for_in(base, name), items).unwrap();
+    }
 
     struct TempHub(PathBuf);
 
@@ -610,5 +724,96 @@ mod tests {
         save_board_named_in(&hub.0, "KeepMe", &items);
         assert!(delete_board_in(&hub.0, "KeepMe").is_err());
         assert!(board_path_for_in(&hub.0, "KeepMe").exists());
+    }
+
+    fn note(id: &str, text: &str) -> BoardItem {
+        BoardItem::Note {
+            id: id.into(),
+            x: 0.0,
+            y: 0.0,
+            w: 220.0,
+            text: text.into(),
+            color: "#9aa0a6".into(),
+            font_size: 13.0,
+            pinned_node: None,
+            author: None,
+            to: None,
+        }
+    }
+
+    fn ids(items: &[BoardItem]) -> Vec<&str> {
+        items.iter().map(BoardItem::id).collect()
+    }
+
+    #[test]
+    fn loads_a_board_written_before_authors_existed() {
+        let hub = TempHub::new("old-format");
+        ensure_hub_in(&hub.0);
+        fs::write(
+            board_file_in(&hub.0),
+            r##"[{"type":"note","id":"n1","x":1.0,"y":2.0,"text":"hi"},
+                {"type":"image","id":"i1","url":"/hub/images/a.png","filename":"a.png","x":0.0,"y":0.0,"w":10.0,"h":10.0},
+                {"type":"rect","id":"r1","x1":0.0,"y1":0.0,"x2":1.0,"y2":1.0}]"##,
+        )
+        .unwrap();
+        let items = load_board_named_in(&hub.0, "Main");
+        assert_eq!(ids(&items), ["n1", "i1", "r1"]);
+        assert!(matches!(&items[0], BoardItem::Note { author: None, to: None, .. }));
+        assert!(matches!(&items[1], BoardItem::Image { author: None, used_by, .. } if used_by.is_empty()));
+        // Saving does not add empty fields.
+        save_board_named_in(&hub.0, "Main", &items);
+        let raw = fs::read_to_string(board_file_in(&hub.0)).unwrap();
+        assert!(!raw.contains("author") && !raw.contains("used_by"));
+    }
+
+    #[test]
+    fn merge_keeps_both_sides() {
+        let base = vec![note("a", "a"), note("b", "b"), note("c", "c")];
+        // I edited a, deleted b, added m. They edited b and c, added t.
+        let mine = vec![note("a", "mine"), note("c", "c"), note("m", "m")];
+        let theirs = vec![note("a", "a"), note("b", "theirs"), note("c", "theirs"), note("t", "t")];
+        let got = merge(&base, &mine, &theirs);
+        assert_eq!(got, [note("a", "mine"), note("c", "theirs"), note("m", "m"), note("t", "t")]);
+    }
+
+    #[test]
+    fn undo_after_an_outside_post_keeps_the_post() {
+        let before = vec![note("a", "a")];
+        let edited = vec![note("a", "a"), note("m", "m")];
+        let disk_after_post = vec![note("a", "a"), note("m", "m"), note("agent", "x")];
+        // The undo snapshot taken before my edit adopts the outside change.
+        let snapshot = merge(&edited, &before, &disk_after_post);
+        assert_eq!(ids(&snapshot), ["a", "agent"]);
+    }
+
+    #[test]
+    fn two_writers_lose_nothing() {
+        let hub = TempHub::new("writers");
+        ensure_hub_in(&hub.0);
+        let dir = hub.0.clone();
+        let agent = std::thread::spawn(move || {
+            for i in 0..40 {
+                update_board_in(&dir, "Main", |items| items.push(note(&format!("agent{i}"), "a"))).unwrap();
+            }
+        });
+        let mut base: Vec<BoardItem> = Vec::new();
+        let mut mine: Vec<BoardItem> = Vec::new();
+        for i in 0..40 {
+            mine.push(note(&format!("app{i}"), "m"));
+            mine = sync_board_in(&hub.0, "Main", &base, &mine).unwrap();
+            base = mine.clone();
+        }
+        agent.join().unwrap();
+        assert_eq!(load_board_named_in(&hub.0, "Main").len(), 80);
+    }
+
+    #[test]
+    fn sync_does_not_resurrect_a_deleted_board() {
+        let hub = TempHub::new("gone");
+        let items = vec![note("a", "a")];
+        save_board_named_in(&hub.0, "Scratch", &items);
+        delete_board_in(&hub.0, "Scratch").unwrap();
+        assert!(sync_board_in(&hub.0, "Scratch", &items, &items).is_none());
+        assert!(!board_path_for_in(&hub.0, "Scratch").exists());
     }
 }

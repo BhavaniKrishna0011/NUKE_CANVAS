@@ -59,9 +59,11 @@ impl NukeApp {
             } else if resp.lost_focus() {
                 let (old_n, new_n) = (old.clone(), draft.clone());
                 self.renaming_board = None;
+                self.flush_board();
                 if let Ok(final_name) = board::rename_board(&old_n, &new_n) {
                     if self.active_board == old_n {
                         self.active_board = final_name;
+                        self.adopt_board(self.items.clone());
                     }
                     self.boards = board::list_boards();
                 }
