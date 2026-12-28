@@ -1061,7 +1061,8 @@ impl NukeApp {
         self.launcher.open = open;
 
         if should_launch {
-            let mut cmd = Command::new("claude");
+            let claude_bin = find_claude_bin();
+            let mut cmd = Command::new(&claude_bin);
             if !self.launcher.cwd.trim().is_empty() {
                 cmd.current_dir(self.launcher.cwd.trim());
             }
@@ -1077,6 +1078,9 @@ impl NukeApp {
             if !self.launcher.prompt.trim().is_empty() {
                 cmd.arg(self.launcher.prompt.trim());
             }
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
             match cmd.spawn() {
                 Ok(child) => {
                     self.toast(format!("Launched Claude (PID {})", child.id()));
@@ -1086,7 +1090,7 @@ impl NukeApp {
                     self.refresh();
                 }
                 Err(e) => {
-                    self.launcher.status = format!("Error: {e}");
+                    self.launcher.status = format!("Error ({}): {e}", claude_bin.display());
                 }
             }
         }
@@ -2787,6 +2791,49 @@ fn section_box(ui: &mut Ui, title: &str, body: &str) {
         .show(ui, |ui| {
             ui.label(egui::RichText::new(if body.is_empty() { "—" } else { body }).monospace().size(11.0).color(TEXT));
         });
+}
+
+fn find_claude_bin() -> std::path::PathBuf {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("claude");
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".local/bin/claude",
+            ".npm-global/bin/claude",
+            ".cargo/bin/claude",
+        ] {
+            let p = home.join(rel);
+            if p.is_file() {
+                return p;
+            }
+        }
+        // Search fnm node versions (newest first)
+        let fnm_dir = home.join(".local/share/fnm/node-versions");
+        if let Ok(entries) = std::fs::read_dir(fnm_dir) {
+            let mut found: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("installation/bin/claude"))
+                .filter(|p| p.is_file())
+                .collect();
+            found.sort();
+            if let Some(latest) = found.pop() {
+                return latest;
+            }
+        }
+    }
+    for abs in ["/usr/local/bin/claude", "/usr/bin/claude"] {
+        let p = std::path::PathBuf::from(abs);
+        if p.is_file() {
+            return p;
+        }
+    }
+    std::path::PathBuf::from("claude")
 }
 
 fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
