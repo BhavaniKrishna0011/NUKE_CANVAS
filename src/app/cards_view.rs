@@ -1,15 +1,18 @@
-//! The **Live** strip above the board, and the thread that keeps it current.
+//! Live cards floating on the board, linked to their session, and the thread that keeps them current.
 
+use super::room_view::is_session;
 use super::NukeApp;
-use crate::theme::{self, BG_BOARD, LINK, OK, SEPARATOR, SURFACE, TEXT, TEXT_2, TEXT_3, WAIT};
+use crate::theme::{self, LINK, OK, SEPARATOR, SURFACE, TEXT, TEXT_2, TEXT_3, WAIT};
 use chrono::{Local, TimeZone};
-use egui::{Align, Layout, Margin, Rect, Rounding, Sense, Stroke, Ui, Vec2};
+use egui::emath::TSTransform;
+use egui::{Align, Layout, Margin, Painter, Pos2, Rect, Rounding, Sense, Stroke, Ui, Vec2};
 use nuke_desktop::cards::{self, Body, Card, Level, StepState};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
+const CARD_WIDTH: f32 = 260.0;
 /// A progress card silent for this long is marked as possibly stuck.
 const STALE_SECS: i64 = 600;
 
@@ -199,59 +202,138 @@ impl NukeApp {
         }
     }
 
-    /// Pinned above the canvas, so it stays put while the board pans and zooms.
-    pub(super) fn draw_cards(&mut self, ui: &mut Ui) {
-        if self.cards.is_empty() {
-            return;
+    /// The session node a card hangs from.
+    fn card_owner(&self, card: &Card) -> Option<String> {
+        let claudes = &self.state.claudes;
+        let by_pid = card.pid.and_then(|p| claudes.iter().find(|c| c.pid as u32 == p));
+        let owner = by_pid.or_else(|| claudes.iter().find(|c| is_session(c, &card.from)))?;
+        Some(["claude-", &owner.pid.to_string()].concat())
+    }
+
+    fn node_rect(&self, id: &str) -> Option<Rect> {
+        let node = self.graph_nodes.iter().find(|n| n.id == id)?;
+        Some(Rect::from_min_size(*self.node_positions.get(id)?, node.size))
+    }
+
+    /// Gives each new card a free spot under the graph, near its session.
+    pub(super) fn place_cards(&mut self, width: f32) {
+        let ids: Vec<String> = self.cards.iter().map(|s| s.card.id()).collect();
+        self.card_rects.retain(|id, _| ids.contains(id));
+        let nodes: Vec<Rect> = self.graph_nodes.iter().filter_map(|n| self.node_rect(&n.id)).collect();
+        let left = nodes.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+        let left = if left.is_finite() { left } else { 40.0 };
+        let bottom = nodes.iter().fold(0.0_f32, |low, r| low.max(r.bottom()));
+        let size = Vec2::new(CARD_WIDTH + 28.0, 150.0);
+        for i in 0..self.cards.len() {
+            let id = self.cards[i].card.id();
+            if self.card_rects.contains_key(&id) {
+                continue;
+            }
+            let owner = self.card_owner(&self.cards[i].card).and_then(|o| self.node_rect(&o));
+            let mut spot = Rect::from_min_size(Pos2::new(owner.map_or(left, |r| r.left()), bottom + 56.0), size);
+            // Side by side, so lines do not run through cards; wrap at the board's width.
+            while let Some(hit) = self.card_rects.values().find(|r| r.intersects(spot)).copied() {
+                let mut next = Pos2::new(hit.right() + 24.0, spot.top());
+                if next.x + size.x > left + width {
+                    next = Pos2::new(left, hit.bottom() + 24.0);
+                }
+                spot = Rect::from_min_size(next, size);
+            }
+            self.card_rects.insert(id, spot);
         }
-        let max = (ui.available_height() * 0.5).max(160.0);
+    }
+
+    /// Lines from each session to the cards it showed.
+    pub(super) fn paint_card_edges(&self, painter: &Painter, canvas_rect: Rect) {
+        let selected = self.selected_node_id();
+        for shown in &self.cards {
+            let Some(owner) = self.card_owner(&shown.card) else { continue };
+            let (Some(from), Some(to)) = (self.node_rect(&owner), self.card_rects.get(&shown.card.id())) else {
+                continue;
+            };
+            let p0 = self.world_to_screen(canvas_rect, from.center_bottom());
+            let p3 = self.world_to_screen(canvas_rect, to.center_top());
+            let bend = Vec2::new(0.0, ((p3.y - p0.y) * 0.5).clamp(-80.0, 80.0));
+            let color = if selected.as_deref() == Some(owner.as_str()) { theme::ACCENT } else { theme::EDGE };
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [p0, p0 + bend, p3 - bend, p3],
+                false,
+                egui::Color32::TRANSPARENT,
+                Stroke::new(1.5_f32, color),
+            ));
+        }
+    }
+
+    /// The cards themselves: widgets in a layer that pans and zooms with the canvas.
+    /// Returns whether the pointer is over one.
+    pub(super) fn draw_cards(&mut self, ui: &mut Ui, canvas_rect: Rect) -> bool {
+        let ctx = ui.ctx().clone();
+        let to_screen = TSTransform::new(canvas_rect.min.to_vec2() + self.pan, self.zoom);
         let mut dismiss = None;
-        // A plain frame, not a panel: a panel would keep its first, too small height.
-        egui::Frame::none()
-            .fill(BG_BOARD)
-            .inner_margin(Margin::symmetric(12.0, 10.0))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("live_cards").max_height(max).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    for shown in &self.cards {
-                        let card = &shown.card;
-                        egui::Frame::none()
-                            .fill(SURFACE)
-                            .stroke(Stroke::new(1.0_f32, SEPARATOR))
-                            .rounding(Rounding::same(12.0))
-                            .inner_margin(Margin::symmetric(14.0, 10.0))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(&card.title).font(theme::semibold(13.0)).color(TEXT));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let x = egui::Button::new(egui::RichText::new("×").size(16.0).color(TEXT_3))
-                                            .frame(false)
-                                            .min_size(Vec2::splat(28.0));
-                                        if ui.add(x).on_hover_text("Dismiss").clicked() {
-                                            dismiss = Some(card.id());
-                                        }
-                                    });
-                                });
-                                body(ui, card);
-                                let age = (Local::now().timestamp() - card.updated).max(0);
-                                let stale = matches!(card.body, Body::Progress { .. }) && age > STALE_SECS;
-                                let mut foot = [&card.from, " · ", &span(age), " ago"].concat();
-                                if !shown.reachable {
-                                    foot.push_str(" · source not reachable");
-                                } else if stale {
-                                    foot.push_str(" · no change for a while");
-                                }
-                                let warn = !shown.reachable || stale;
-                                label(ui, foot, 12.0, if warn { theme::WAIT_TEXT } else { TEXT_3 });
-                            });
-                    }
-                });
-            });
+        let mut hovered = false;
+        for shown in &self.cards {
+            let card = &shown.card;
+            let id = card.id();
+            let Some(at) = self.card_rects.get(&id).map(|r| r.min) else { continue };
+            let area = egui::Area::new(egui::Id::new(("card", &id)))
+                .order(egui::Order::Background)
+                .current_pos(at)
+                .movable(true)
+                .constrain(false);
+            let layer = area.layer();
+            ctx.set_sublayer(ui.layer_id(), layer);
+            ctx.set_transform_layer(layer, to_screen);
+            let response = area
+                .show(&ctx, |ui| {
+                    ui.set_clip_rect(to_screen.inverse() * canvas_rect);
+                    egui::Frame::none()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0_f32, SEPARATOR))
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(Margin::symmetric(14.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_width(CARD_WIDTH);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            if card_contents(ui, shown) {
+                                dismiss = Some(id.clone());
+                            }
+                        });
+                })
+                .response;
+            hovered |= response.contains_pointer();
+            self.card_rects.insert(id, response.rect);
+        }
         if let Some(id) = dismiss {
             self.cards.retain(|s| s.card.id() != id);
             let _ = self.cards_tx.send(id);
         }
+        hovered
     }
+}
+
+/// Title, body and footer. Returns true when **×** is clicked.
+fn card_contents(ui: &mut Ui, shown: &Shown) -> bool {
+    let card = &shown.card;
+    let mut dismissed = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(&card.title).font(theme::semibold(13.0)).color(TEXT));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let x = egui::Button::new(egui::RichText::new("×").size(16.0).color(TEXT_3))
+                .frame(false)
+                .min_size(Vec2::splat(28.0));
+            dismissed = ui.add(x).on_hover_text("Dismiss").clicked();
+        });
+    });
+    body(ui, card);
+    let age = (Local::now().timestamp() - card.updated).max(0);
+    let stale = matches!(card.body, Body::Progress { .. }) && age > STALE_SECS;
+    let mut foot = [&card.from, " · ", &span(age), " ago"].concat();
+    if !shown.reachable {
+        foot.push_str(" · source not reachable");
+    } else if stale {
+        foot.push_str(" · no change for a while");
+    }
+    let warn = !shown.reachable || stale;
+    label(ui, foot, 12.0, if warn { theme::WAIT_TEXT } else { TEXT_3 });
+    dismissed
 }

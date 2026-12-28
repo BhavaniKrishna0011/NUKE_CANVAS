@@ -209,6 +209,7 @@ impl ShowArg {
         };
         Ok(Card {
             from,
+            pid: Some(std::os::unix::process::parent_id()),
             key: self.key,
             title: self.title,
             updated: chrono::Local::now().timestamp(),
@@ -363,7 +364,7 @@ impl Hub {
         }
     }
 
-    #[tool(description = "Show the person a live card in NUKE, above the board. Use it for anything they want to watch or glance at: \
+    #[tool(description = "Show the person a live card floating on the NUKE board, linked to your session. Use it for anything they want to watch or glance at: \
         a render or build ETA (kind progress), key numbers (stats), the steps of a task (checklist), a small comparison (table), \
         or something that needs their attention (message). Call again with the same key to update it. For long jobs give progress a \
         `source` file or localhost URL once, so you do not have to keep calling.")]

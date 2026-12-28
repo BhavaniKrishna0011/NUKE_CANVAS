@@ -367,6 +367,10 @@ pub struct NukeApp {
     cards: Vec<cards_view::Shown>,
     cards_tx: Sender<String>,
     cards_rx: Receiver<Vec<cards_view::Shown>>,
+    /// Where each card sits, in canvas coordinates.
+    card_rects: HashMap<String, Rect>,
+    /// The view has been fitted once to include cards.
+    cards_fitted: bool,
     /// What the last live launch has to say.
     launch_rx: Option<Receiver<String>>,
 
@@ -508,6 +512,8 @@ impl NukeApp {
             followed: Vec::new(),
             message_lines: false,
             cards: Vec::new(),
+            card_rects: HashMap::new(),
+            cards_fitted: false,
             cards_tx,
             cards_rx,
             launch_rx: None,
@@ -1032,6 +1038,10 @@ impl NukeApp {
                 max.y = max.y.max(p.y + n.size.y);
             }
         }
+        for r in self.card_rects.values() {
+            min = min.min(r.min);
+            max = max.max(r.max);
+        }
         if !min.x.is_finite() {
             return;
         }
@@ -1047,6 +1057,19 @@ impl NukeApp {
             canvas_rect.width() * 0.5 - cx * self.zoom,
             canvas_rect.height() * 0.5 - cy * self.zoom,
         );
+    }
+
+    /// Cards are for reading: rather than zoom far out, show the board from its top left.
+    fn keep_cards_readable(&mut self) {
+        const READABLE: f32 = 1.0;
+        if self.zoom >= READABLE {
+            return;
+        }
+        let cards = self.card_rects.values().map(|r| r.min);
+        let nodes = self.graph_nodes.iter().filter_map(|n| self.node_positions.get(&n.id).copied());
+        let top_left = cards.chain(nodes).fold(Pos2::new(f32::INFINITY, f32::INFINITY), Pos2::min);
+        self.zoom = READABLE;
+        self.pan = Vec2::splat(16.0) - top_left.to_vec2() * READABLE;
     }
 
     fn world_to_screen(&self, canvas_rect: Rect, p: Pos2) -> Pos2 {
@@ -2326,6 +2349,14 @@ impl NukeApp {
             {
                 let rect = ui.max_rect();
                 self.last_canvas_rect = rect;
+                if self.has_completed_initial_scan {
+                    self.place_cards(rect.width().max(960.0));
+                    if !self.cards_fitted && !self.card_rects.is_empty() {
+                        self.cards_fitted = true;
+                        self.fit_view(rect);
+                        self.keep_cards_readable();
+                    }
+                }
                 if !self.initialized_fit && self.has_completed_initial_scan {
                     self.initialized_fit = true;
                     self.fit_view(rect);
@@ -2347,7 +2378,8 @@ impl NukeApp {
                 }
 
                 // Zoom with scroll wheel (cursor-centered)
-                if resp.hovered() {
+                let over_card = self.draw_cards(ui, rect);
+                if resp.hovered() || over_card {
                     let scroll = ctx.input(|i| i.raw_scroll_delta.y);
                     if scroll.abs() > 0.1 {
                         let factor = if scroll > 0.0 { 1.1 } else { 1.0 / 1.1 };
@@ -2393,6 +2425,7 @@ impl NukeApp {
                     self.paint_edges(&painter, rect);
                 }
                 self.paint_drop_hint(&painter, rect);
+                self.paint_card_edges(&painter, rect);
                 self.paint_nodes(&painter, rect);
 
                 // 4. Foreground drawings (images, notes, arrows, pen, text)
@@ -4561,6 +4594,8 @@ mod tests {
             followed: Vec::new(),
             message_lines: false,
             cards: Vec::new(),
+            card_rects: HashMap::new(),
+            cards_fitted: false,
             cards_tx: mpsc::channel().0,
             cards_rx: mpsc::channel().1,
             launch_rx: None,

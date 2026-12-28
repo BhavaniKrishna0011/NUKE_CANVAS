@@ -67,6 +67,9 @@ pub enum Body {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub from: String,
+    /// The `claude` process that showed it, to link the card to its session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
     /// The agent's own name for this card; showing it again replaces it.
     pub key: String,
     pub title: String,
@@ -256,6 +259,7 @@ mod tests {
     fn progress(source: Option<&str>) -> Card {
         Card {
             from: "render".into(),
+            pid: None,
             key: "shot 1".into(),
             title: "Render".into(),
             updated: 1,

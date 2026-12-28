@@ -8,7 +8,7 @@ Native Rust desktop application (`eframe` / `egui`): a chat app for **Claude Cod
 - **Board** items can be listed, viewed and posted by agents through `nuke-mcp`. Images show who posted them and how many sessions have read them; notes can hand work to another session.
 
 ## Live cards
-Agents put things in front of you with `show` (and remove them with `dismiss`). Cards sit above the board in every chat and in `# hub`, outside the canvas, one file each in `hub/cards/`.
+Agents put things in front of you with `show` (and remove them with `dismiss`). Each card floats on the board like a process tag, with a line to the session that made it. Drag it where you like; it pans and zooms with the canvas. One file each in `hub/cards/`.
 
 | Kind | Shows | Fields |
 |---|---|---|
