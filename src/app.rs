@@ -1046,6 +1046,7 @@ impl NukeApp {
                 text: text.trim().to_string(),
                 color: self.color_hex.clone(),
                 font_size: 13.0,
+                pinned_node: None,
             });
             self.selection = Some(Selection::Item(id));
             self.save_board();
@@ -1436,7 +1437,7 @@ impl NukeApp {
             }
         }
 
-        // 2. Otherwise open a new Kitty window in its CWD (attaching claude agents if headless Claude)
+        // 2. Otherwise open a new Kitty window in its CWD (attaching directly to headless Claude jobId)
         let dir = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
             cwd
         } else {
@@ -1446,7 +1447,17 @@ impl NukeApp {
         cmd.args(["--directory", dir]);
         if is_claude {
             let claude_bin = find_claude_bin();
-            cmd.args(["-e", claude_bin.to_string_lossy().as_ref(), "agents"]);
+            let job_id = self
+                .state
+                .claudes
+                .iter()
+                .find(|c| c.pid == pid && !c.job_id.is_empty())
+                .map(|c| c.job_id.clone());
+            if let Some(jid) = job_id {
+                cmd.args(["-e", claude_bin.to_string_lossy().as_ref(), "attach", &jid]);
+            } else {
+                cmd.args(["-e", claude_bin.to_string_lossy().as_ref(), "agents"]);
+            }
         }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -2089,6 +2100,26 @@ impl NukeApp {
                         format!("Latest ({})", c.session.last_ago)
                     };
                     section_box(ui, &lbl, &c.session.latest_action);
+                    if !c.session.tail_lines.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("LIVE LOG").size(10.0).color(DIM));
+                        egui::Frame::none()
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .rounding(Rounding::same(5.0))
+                            .inner_margin(egui::Margin::same(7.0))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("claude_live_log")
+                                    .max_height(190.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        for ln in &c.session.tail_lines {
+                                            ui.label(egui::RichText::new(ln).monospace().size(10.0).color(MUTED));
+                                        }
+                                    });
+                            });
+                    }
                     if !c.session.recent_actions.is_empty() {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("RECENT").size(10.0).color(DIM));
@@ -2178,8 +2209,13 @@ impl NukeApp {
         let mut gestures: Vec<(egui::Response, bool)> = Vec::with_capacity(5);
 
         // Type-specific flexible properties
+        let live_nodes: Vec<(String, String)> = self
+            .graph_nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.title.clone()))
+            .collect();
         match &mut self.items[idx] {
-            BoardItem::Rect { x1, y1, x2, y2, stroke_width, fill_alpha, label, .. } => {
+            BoardItem::Rect { x1, y1, x2, y2, stroke_width, fill_alpha, label, pinned_node, .. } => {
                 ui.label(egui::RichText::new("LABEL").size(10.0).color(DIM));
                 let r = ui.text_edit_singleline(label);
                 let c = r.changed();
@@ -2187,6 +2223,23 @@ impl NukeApp {
                     changed = true;
                 }
                 gestures.push((r, c));
+                ui.add_space(6.0);
+                let cur_pin = pinned_node
+                    .as_deref()
+                    .and_then(|pid| live_nodes.iter().find(|(id, _)| id == pid).map(|(_, t)| t.as_str()))
+                    .unwrap_or("None");
+                egui::ComboBox::from_id_salt("pin_rect_node")
+                    .selected_text(format!("Pin: {cur_pin}"))
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(pinned_node, None, "None").changed() {
+                            changed = true;
+                        }
+                        for (nid, title) in &live_nodes {
+                            if ui.selectable_value(pinned_node, Some(nid.clone()), title).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
                 ui.add_space(6.0);
                 let r = ui.add(egui::Slider::new(stroke_width, 1.0..=8.0).text("Stroke"));
                 let c = r.changed();
@@ -2246,7 +2299,7 @@ impl NukeApp {
                 }
                 gestures.push((r, c));
             }
-            BoardItem::Note { text, w, font_size, .. } => {
+            BoardItem::Note { text, w, font_size, pinned_node, .. } => {
                 ui.label(egui::RichText::new("NOTE").size(10.0).color(DIM));
                 let r = ui.add(egui::TextEdit::multiline(text).desired_rows(5).desired_width(f32::INFINITY));
                 let c = r.changed();
@@ -2254,6 +2307,23 @@ impl NukeApp {
                     changed = true;
                 }
                 gestures.push((r, c));
+                ui.add_space(6.0);
+                let cur_pin = pinned_node
+                    .as_deref()
+                    .and_then(|pid| live_nodes.iter().find(|(id, _)| id == pid).map(|(_, t)| t.as_str()))
+                    .unwrap_or("None");
+                egui::ComboBox::from_id_salt("pin_note_node")
+                    .selected_text(format!("Pin: {cur_pin}"))
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(pinned_node, None, "None").changed() {
+                            changed = true;
+                        }
+                        for (nid, title) in &live_nodes {
+                            if ui.selectable_value(pinned_node, Some(nid.clone()), title).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
                 ui.add_space(6.0);
                 let r = ui.add(egui::Slider::new(w, 120.0..=640.0).text("Width"));
                 let c = r.changed();
@@ -2619,6 +2689,7 @@ impl NukeApp {
                         stroke_width: self.stroke_width,
                         fill_alpha: 0.10,
                         label: String::new(),
+                        pinned_node: None,
                     });
                     self.selection = Some(Selection::Item(id.clone()));
                     self.drag = Some(DragMode::DrawNew { id });
@@ -2743,7 +2814,23 @@ impl NukeApp {
                             np.x = (np.x / 20.0).round() * 20.0;
                             np.y = (np.y / 20.0).round() * 20.0;
                         }
-                        self.node_positions.insert(id, np);
+                        let prev = self.node_positions.get(&id).copied().unwrap_or(orig);
+                        let delta = np - prev;
+                        self.node_positions.insert(id.clone(), np);
+                        // Move any Rect/Note pinned to this node right along with it
+                        if delta.x != 0.0 || delta.y != 0.0 {
+                            for it in &mut self.items {
+                                let is_pinned = match it {
+                                    BoardItem::Rect { pinned_node, .. } | BoardItem::Note { pinned_node, .. } => {
+                                        pinned_node.as_deref() == Some(id.as_str())
+                                    }
+                                    _ => false,
+                                };
+                                if is_pinned {
+                                    it.translate(delta.x, delta.y);
+                                }
+                            }
+                        }
                     }
                     DragMode::Items { ids, start_world, orig_snapshot, last_world: _ } => {
                         let mut delta = wp - start_world;
@@ -3567,7 +3654,11 @@ impl NukeApp {
 
     fn draw_floating_toolbar(&mut self, ui: &mut Ui, rect: Rect) {
         egui::Area::new(egui::Id::new("draw_toolbar"))
-            .fixed_pos(Pos2::new(rect.center().x - 210.0, rect.top() + 12.0))
+            .fixed_pos(Pos2::new(
+                (rect.center().x - 245.0).max(rect.left() + 8.0),
+                rect.top() + 12.0,
+            ))
+            .constrain_to(rect.shrink(6.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::none()
@@ -3963,6 +4054,26 @@ fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
     section_box(ui, &lbl, &a.latest_action);
     ui.add_space(8.0);
     section_box(ui, "Prompt", if a.prompt.is_empty() { &a.cmdline } else { &a.prompt });
+    if !a.tail_lines.is_empty() {
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("LIVE LOG").size(10.0).color(DIM));
+        egui::Frame::none()
+            .fill(BG_INPUT)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .rounding(Rounding::same(5.0))
+            .inner_margin(egui::Margin::same(7.0))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("agy_live_log")
+                    .max_height(190.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for ln in &a.tail_lines {
+                            ui.label(egui::RichText::new(ln).monospace().size(10.0).color(MUTED));
+                        }
+                    });
+            });
+    }
 }
 
 fn claude_node_footer(c: &ClaudeInfo) -> (String, bool) {
@@ -4397,6 +4508,7 @@ mod tests {
             stroke_width: 1.6,
             fill_alpha: 0.1,
             label: label.into(),
+            pinned_node: None,
         }
     }
 

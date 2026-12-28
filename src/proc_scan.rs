@@ -71,6 +71,7 @@ pub struct ClaudeSession {
     pub status_duration_secs: Option<f64>,
     pub waiting_for: String,
     pub usage: Option<TokenUsage>,
+    pub tail_lines: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -103,12 +104,14 @@ pub struct AgyInfo {
     pub cmdline: String,
     pub latest_action: String,
     pub last_ago: String,
+    pub tail_lines: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ClaudeInfo {
     pub pid: i32,
     pub ppid: i32,
+    pub job_id: String,
     pub cwd: String,
     pub display_name: String,
     pub uptime: String,
@@ -287,6 +290,13 @@ impl ProcScanner {
             .values()
             .filter(|p| {
                 if p.comm == "claude" {
+                    // Filter out viewer TUIs like `claude agents`, `claude attach <id>`, `claude logs <id>`
+                    let first_arg = p.cmdline.get(1).map(|s| s.as_str());
+                    if matches!(first_arg, Some("agents" | "attach" | "logs" | "stop" | "rm"))
+                        && read_claude_session_meta(p.pid).is_none()
+                    {
+                        return false;
+                    }
                     return true;
                 }
                 if p.comm == "claude.exe" && p.cmd.contains("bg-spare") && !p.cmd.contains("bg-pty-host") {
@@ -386,11 +396,13 @@ impl ProcScanner {
             }
             let sub = subtree_map.get(cpid).cloned().unwrap_or_default();
             let running_cmd = active_running_cmd(&sub, session.status);
+            let job_id = meta.as_ref().map(|m| m.job_id.clone()).unwrap_or_default();
             claude_map.insert(
                 *cpid,
                 ClaudeInfo {
                     pid: *cpid,
                     ppid: p.ppid,
+                    job_id,
                     cwd: real_cwd.to_string(),
                     display_name: format!("Claude · {raw_title}"),
                     uptime: fmt_duration(p.elapsed),
@@ -440,8 +452,8 @@ impl ProcScanner {
                 cwds_to_check.insert(p.cwd.clone());
             }
 
-            let (latest_action, last_ago, last_activity_epoch) = if role == "ide-hub" {
-                ("Antigravity IDE hub server".to_string(), String::new(), None)
+            let (latest_action, last_ago, last_activity_epoch, tail_lines) = if role == "ide-hub" {
+                ("Antigravity IDE hub server".to_string(), String::new(), None, Vec::new())
             } else {
                 find_agy_activity(&prompt, p.start_epoch)
             };
@@ -472,6 +484,7 @@ impl ProcScanner {
                 cmdline: truncate_chars(&p.cmd, 500),
                 latest_action,
                 last_ago,
+                tail_lines,
             };
 
             if let Some(cpid) = owner_claude {
@@ -1067,9 +1080,39 @@ fn derive_agy_name(prompt: &str, cwd: &str, role: &str, pid: i32) -> String {
             "AGY CLI".to_string()
         };
     }
-    if let Some(first) = prompt.lines().map(str::trim).find(|l| !l.is_empty()) {
-        let mut t = first.trim_start_matches('#').trim().to_string();
-        for pfx in ["Goal:", "goal:", "Objective:", "objective:", "Brief:", "brief:", "Instructions:", "instructions:"] {
+    if !prompt.is_empty() {
+        let mut chosen = String::new();
+        for raw_ln in prompt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let low = raw_ln.to_lowercase();
+            if low.starts_with("you are one of ")
+                || low.starts_with("you are an agent")
+                || low.starts_with("you are a subagent")
+                || low.starts_with("work only inside")
+                || low.starts_with("do not touch")
+                || low.starts_with("never modify")
+                || low.starts_with("important:")
+            {
+                if let Some(idx) = raw_ln.find("Your ") {
+                    let tail = raw_ln[idx..].trim();
+                    if tail.len() >= 10 {
+                        chosen = tail.to_string();
+                        break;
+                    }
+                }
+                continue;
+            }
+            chosen = raw_ln.to_string();
+            break;
+        }
+        if chosen.is_empty() {
+            chosen = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+        }
+        let mut t = chosen.trim_start_matches('#').trim().to_string();
+        for pfx in [
+            "Goal:", "goal:", "Objective:", "objective:", "Brief:", "brief:",
+            "Instructions:", "instructions:", "Your task:", "your task:",
+            "Your job:", "your job:", "Role:", "role:", "Task:", "task:",
+        ] {
             if let Some(rest) = t.strip_prefix(pfx) {
                 t = rest.trim().to_string();
                 break;
@@ -1078,7 +1121,7 @@ fn derive_agy_name(prompt: &str, cwd: &str, role: &str, pid: i32) -> String {
         if t.chars().count() > 42 {
             if let Some(idx) = t.find([',', '.', ';', '(']) {
                 let cut = t[..idx].trim();
-                if cut.chars().count() >= 10 {
+                if cut.chars().count() >= 8 {
                     t = cut.to_string();
                 }
             }
@@ -1271,6 +1314,7 @@ pub fn list_saved_claude_sessions(limit: usize) -> Vec<SavedClaudeSession> {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct ClaudeSessionMeta {
     session_id: String,
+    job_id: String,
     cwd: String,
     name: String,
     status: AgentStatus,
@@ -1339,6 +1383,7 @@ fn parse_claude_session_meta_str(raw: &str, now_ms: f64) -> Option<ClaudeSession
     };
     Some(ClaudeSessionMeta {
         session_id: obj.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        job_id: obj.get("jobId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         cwd: obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         name: obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         status,
@@ -1495,6 +1540,14 @@ pub fn parse_claude_transcript_lines(lines: &[String], mtime: f64) -> ClaudeSess
         }
     }
 
+    let mut tail_lines: Vec<String> = actions
+        .iter()
+        .rev()
+        .take(25)
+        .map(|a| format!("[{}] {}", a.name, truncate_chars(&a.text, 120)))
+        .collect();
+    tail_lines.reverse();
+
     actions.reverse();
     actions.truncate(8);
     let latest_action = actions
@@ -1516,6 +1569,7 @@ pub fn parse_claude_transcript_lines(lines: &[String], mtime: f64) -> ClaudeSess
         status_duration_secs: None,
         waiting_for: String::new(),
         usage: last_usage,
+        tail_lines,
     }
 }
 
@@ -1534,13 +1588,13 @@ fn summarize_input(inp: Option<&Value>) -> String {
     String::new()
 }
 
-fn find_agy_activity(prompt: &str, start_epoch: f64) -> (String, String, Option<f64>) {
+fn find_agy_activity(prompt: &str, start_epoch: f64) -> (String, String, Option<f64>, Vec<String>) {
     let Some(home) = dirs::home_dir() else {
-        return (String::new(), String::new(), None);
+        return (String::new(), String::new(), None, Vec::new());
     };
     let brain = home.join(".gemini/antigravity-cli/brain");
     let Ok(entries) = fs::read_dir(&brain) else {
-        return (String::new(), String::new(), None);
+        return (String::new(), String::new(), None, Vec::new());
     };
     let mut dirs_vec: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
@@ -1606,29 +1660,31 @@ fn find_agy_activity(prompt: &str, start_epoch: f64) -> (String, String, Option<
     }
 
     let Some((_, tr_path)) = best else {
-        return ("Running…".to_string(), String::new(), None);
+        return ("Running…".to_string(), String::new(), None, Vec::new());
     };
     let Some((lines, mt)) = read_tail_lines(&tr_path, 262_144) else {
-        return ("Running…".to_string(), String::new(), None);
+        return ("Running…".to_string(), String::new(), None, Vec::new());
     };
 
     let mut latest = String::new();
-    for line in lines.iter().rev() {
+    let mut tail_lines = Vec::new();
+    for line in &lines {
         let Ok(obj) = serde_json::from_str::<Value>(line) else { continue };
         if let Some(tcs) = obj.get("tool_calls").and_then(|v| v.as_array()) {
-            if let Some(tc) = tcs.first() {
+            for tc in tcs {
                 let name = tc
                     .get("name")
                     .or_else(|| tc.get("function").and_then(|f| f.get("name")))
                     .and_then(|v| v.as_str())
                     .unwrap_or("Tool");
                 let detail = summarize_input(tc.get("args").or_else(|| tc.get("arguments")));
-                latest = if detail.is_empty() {
+                let msg = if detail.is_empty() {
                     name.to_string()
                 } else {
                     format!("{name}: {detail}")
                 };
-                break;
+                tail_lines.push(format!("[tool] {}", truncate_chars(&msg, 120)));
+                latest = msg;
             }
         }
         let role = obj
@@ -1640,16 +1696,21 @@ fn find_agy_activity(prompt: &str, start_epoch: f64) -> (String, String, Option<
             if let Some(s) = obj.get("content").and_then(|v| v.as_str()) {
                 let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !one.is_empty() {
-                    latest = format!("Reply: {}", truncate_chars(&one, 160));
-                    break;
+                    let msg = format!("Reply: {}", truncate_chars(&one, 160));
+                    tail_lines.push(format!("[reply] {}", truncate_chars(&one, 120)));
+                    latest = msg;
                 }
             }
         }
     }
+    if tail_lines.len() > 25 {
+        let drop_n = tail_lines.len() - 25;
+        tail_lines.drain(0..drop_n);
+    }
     if latest.is_empty() {
         latest = "Working…".to_string();
     }
-    (latest, fmt_ago(mt), Some(mt))
+    (latest, fmt_ago(mt), Some(mt), tail_lines)
 }
 
 #[cfg(test)]

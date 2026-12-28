@@ -23,6 +23,8 @@ pub enum BoardItem {
         fill_alpha: f32,
         #[serde(default)]
         label: String,
+        #[serde(default)]
+        pinned_node: Option<String>,
     },
     Arrow {
         id: String,
@@ -67,6 +69,8 @@ pub enum BoardItem {
         color: String,
         #[serde(default = "default_note_font")]
         font_size: f32,
+        #[serde(default)]
+        pinned_node: Option<String>,
     },
     Image {
         id: String,
@@ -488,6 +492,7 @@ mod tests {
             stroke_width: 1.6,
             fill_alpha: 0.1,
             label: String::new(),
+            pinned_node: None,
         };
         rect.normalize();
         assert_eq!(
@@ -502,6 +507,7 @@ mod tests {
                 stroke_width: 1.6,
                 fill_alpha: 0.1,
                 label: String::new(),
+                pinned_node: None,
             }
         );
 
@@ -532,6 +538,7 @@ mod tests {
             stroke_width: 2.0,
             fill_alpha: 0.1,
             label: "box".into(),
+            pinned_node: None,
         }];
         save_board_named_in(&hub.0, "Work", &inverted);
         let loaded = load_board_named_in(&hub.0, "Work");
