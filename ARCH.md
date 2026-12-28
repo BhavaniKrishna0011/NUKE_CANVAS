@@ -7,7 +7,7 @@
 | File | Responsibility |
 |---|---|
 | `src/main.rs` | Window options and launch. |
-| `src/lib.rs` | What the app and `nuke-mcp` share: `board`, `room`, `inbox`. |
+| `src/lib.rs` | What the app and `nuke-mcp` share: `board`, `room`, `inbox`, `cards`. |
 | `src/board.rs` | `BoardItem`, board files, the hub lock, three-way merge, images. |
 | `src/room.rs` | The append-only room log. |
 | `src/inbox.rs` | Per-session message files and the channel command-line check. |
@@ -19,6 +19,14 @@
 | `src/app/sidebar.rs`, `toolbar.rs`, `board_pane.rs`, `icons.rs` | Layout. |
 | `src/app/chat_view.rs`, `room_view.rs` | Conversation, message box, room, message lines. |
 | `src/app/board_io.rs` | Saver thread: locked merge, outside changes, room, sending. |
+| `src/cards.rs` | Live cards: one file each, validation, reading a progress source. |
+| `src/app/cards_view.rs` | Cards floating on the canvas, linked to sessions; their reader thread. |
+| `src/app/layout.rs` | Dragged positions of tags and cards (`hub/layout.json`). |
+| `src/app/files.rs` | Cards for sent files, previews made off the UI thread, opening. |
+| `src/app/docs.rs` | Tabs beside the board and the markdown reader. |
+| `src/app/mpv.rs` | `libmpv` loaded at run time; one thread per playing file. |
+| `src/app/player.rs` | The video player on the board or in a tab. |
+| `src/app/launch.rs` | Live sessions in NUKE's own tmux server. |
 
 ## Sharing the hub
 
