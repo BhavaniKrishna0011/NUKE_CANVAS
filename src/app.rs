@@ -1500,12 +1500,29 @@ impl NukeApp {
         }
     }
 
-    fn resume_claude_session(&mut self, cwd: &str, session_id: &str) {
+    fn resume_claude_session(&mut self, ctx: &egui::Context, cwd: &str, session_id: &str) {
         let dir = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
             cwd
         } else {
             "/home/devils/NUKE"
         };
+        if self.launcher.live {
+            // Two processes on one conversation would each write their own branch of it.
+            let running = self.state.claudes.iter().find(|c| {
+                c.transcript.as_ref().is_some_and(|t| t.file_stem().is_some_and(|s| s == session_id))
+            });
+            if let Some(pid) = running.map(|c| c.pid) {
+                self.history_open = false;
+                self.select_node(&format!("claude-{pid}"));
+                self.toast("That session is still running. Close it first to reopen it live.");
+                return;
+            }
+            let mut args = launch::claude_args(self.history_rc, "", "");
+            args.extend(["--resume".to_string(), session_id.to_string()]);
+            self.start_live(ctx, dir.into(), args);
+            self.history_open = false;
+            return;
+        }
         let claude_bin = find_claude_bin();
         let mut cmd = Command::new("kitty");
         cmd.args(["--directory", dir, "-e", claude_bin.to_string_lossy().as_ref()]);
@@ -1542,6 +1559,9 @@ impl NukeApp {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.history_search).hint_text("Search title, project, prompt, ID…").desired_width(300.0));
                     ui.checkbox(&mut self.history_rc, "/rc");
+                    ui.checkbox(&mut self.launcher.live, "Live chat from NUKE").on_hover_text(
+                        "Reopens in tmux without a window. NUKE confirms Claude Code's development-channel warning for you.",
+                    );
                     if ui.button("Refresh").clicked() {
                         do_refresh = true;
                     }
@@ -1581,7 +1601,7 @@ impl NukeApp {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui
                                             .add(egui::Button::new(egui::RichText::new("Open").color(ON_ACCENT).size(12.0)).fill(ACCENT))
-                                            .on_hover_text("Resume in Kitty")
+                                            .on_hover_text(if self.launcher.live { "Resume here" } else { "Resume in Kitty" })
                                             .clicked()
                                         {
                                             to_resume = Some((s.cwd.clone(), s.session_id.clone()));
@@ -1599,7 +1619,7 @@ impl NukeApp {
             self.history_items = list_saved_claude_sessions(50);
         }
         if let Some((cwd, sid)) = to_resume {
-            self.resume_claude_session(&cwd, &sid);
+            self.resume_claude_session(ctx, &cwd, &sid);
         }
     }
 
@@ -1618,6 +1638,12 @@ impl NukeApp {
             self.launcher.name.trim(),
             self.launcher.prompt.trim(),
         );
+        self.start_live(ctx, cwd, args);
+        self.launcher.prompt.clear();
+        self.launcher.open = false;
+    }
+
+    fn start_live(&mut self, ctx: &egui::Context, cwd: std::path::PathBuf, args: Vec<String>) {
         let (tx, rx) = mpsc::channel();
         self.launch_rx = Some(rx);
         let ctx = ctx.clone();
@@ -1627,8 +1653,6 @@ impl NukeApp {
             let _ = tx.send(said.unwrap_or_else(|e| e));
             ctx.request_repaint();
         });
-        self.launcher.prompt.clear();
-        self.launcher.open = false;
         self.toast("Starting a live session…");
     }
 
