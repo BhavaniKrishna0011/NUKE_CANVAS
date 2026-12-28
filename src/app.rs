@@ -3875,14 +3875,23 @@ impl NukeApp {
                             ui.label(egui::RichText::new(format!("{:.1}", p.cpu_pct)).monospace().size(11.5).color(if p.cpu_pct >= 10.0 { N8N } else { TEXT }));
                             ui.label(egui::RichText::new(format!("{:.1}M", p.mem_mb)).monospace().size(11.5));
                             ui.label(egui::RichText::new(&p.uptime).monospace().size(11.0).color(DIM));
-                            if is_killable_tag(&p.tag) {
+                            let is_self_or_init = p.pid <= 1 || p.pid as u32 == std::process::id();
+                            if !is_self_or_init {
                                 let armed = self
                                     .confirm_kill
                                     .is_some_and(|(kp, until)| kp == p.pid && Instant::now() < until);
                                 if armed {
-                                    if ui.add(egui::Button::new(egui::RichText::new("Confirm").color(Color32::WHITE).size(10.5)).fill(N8N)).clicked() {
-                                        table_kill = Some((p.pid, false));
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui.add(egui::Button::new(egui::RichText::new("Stop").color(Color32::WHITE).size(10.5)).fill(N8N)).clicked() {
+                                            table_kill = Some((p.pid, false));
+                                        }
+                                        if ui.add(egui::Button::new(egui::RichText::new("-9").color(Color32::WHITE).size(10.5)).fill(Color32::from_rgb(0xb9, 0x1c, 0x1c))).on_hover_text("Force kill (SIGKILL)").clicked() {
+                                            table_kill = Some((p.pid, true));
+                                        }
+                                        if ui.add(egui::Button::new(egui::RichText::new("×").color(MUTED).size(10.5)).frame(false)).on_hover_text("Cancel").clicked() {
+                                            self.confirm_kill = None;
+                                        }
+                                    });
                                 } else if ui.add(egui::Button::new(egui::RichText::new("Kill").color(N8N).size(10.5)).frame(false)).clicked() {
                                     self.confirm_kill = Some((p.pid, Instant::now() + Duration::from_secs(5)));
                                 }
