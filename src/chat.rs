@@ -86,7 +86,9 @@ impl Transcript {
                 let Some(a) = obj.get("attachment") else { return };
                 if a.get("type").and_then(Value::as_str) == Some("queued_command")
                     && a.get("commandMode").and_then(Value::as_str) == Some("prompt")
-                    && a.get("isMeta").and_then(Value::as_bool) != Some(true)
+                    // Channel messages are marked meta; the person typed them all the same.
+                    && (a.get("isMeta").and_then(Value::as_bool) != Some(true)
+                        || a.get("prompt").and_then(Value::as_str).and_then(channel_body).is_some())
                 {
                     self.push_user_content(a.get("prompt"), ts);
                 }
@@ -368,6 +370,14 @@ mod tests {
         let mut t = Transcript::default();
         lines.iter().for_each(|l| t.push_line(l));
         t.turns
+    }
+
+    #[test]
+    fn a_message_from_nuke_queued_while_busy_is_shown() {
+        let mut t = Transcript::default();
+        t.push_line(r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","isMeta":true,"prompt":"<channel source=\"nuke\">\nhello\n</channel>"}}"#);
+        t.push_line(r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","isMeta":true,"prompt":"a system note"}}"#);
+        assert!(matches!(&t.turns[..], [Turn::User { text, .. }] if text == "hello"));
     }
 
     #[test]
