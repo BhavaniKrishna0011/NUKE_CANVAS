@@ -1,9 +1,10 @@
 //! The centre column for one session: messages, live status, waiting banner, message box.
 
 use super::icons::{self, Icon};
+use super::room_view::Direct;
 use super::{board_io, short_name, NukeApp};
 use crate::board::BoardItem;
-use crate::chat::{Tool, Turn};
+use crate::chat::{self, Tool, Turn};
 use crate::proc_scan::{AgentStatus, ClaudeInfo};
 use crate::theme::{self, ACCENT, BG_CHAT, BORDER, SEPARATOR, SURFACE, TEXT, TEXT_2, TEXT_3, WAIT};
 use chrono::{Local, TimeZone};
@@ -63,7 +64,7 @@ fn stamp(ts: i64) -> String {
 }
 
 /// Centres a column of at most `COLUMN` px with `pad` either side.
-fn column<R>(ui: &mut Ui, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub(super) fn column<R>(ui: &mut Ui, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     let width = (ui.available_width() - pad * 2.0).clamp(120.0, COLUMN);
     let side = ((ui.available_width() - width) * 0.5).max(0.0);
     ui.horizontal_top(|ui| {
@@ -249,13 +250,33 @@ impl NukeApp {
             self.chat_path = want.clone();
             self.chat_turns = Default::default();
             self.chat_truncated = false;
-            let _ = self.chat_tx.send(want);
+            let _ = self.chat_tx.send(chat::Command::Open(want));
         }
-        while let Ok(snap) = self.chat_rx.try_recv() {
-            if Some(&snap.path) == self.chat_path.as_ref() {
-                self.chat_turns = snap.turns;
-                self.chat_truncated = snap.truncated;
-                self.confirm_delivered();
+        let follow: Vec<_> = self.state.claudes.iter().filter_map(|c| c.transcript.clone()).collect();
+        if follow != self.followed {
+            self.followed = follow.clone();
+            self.relays.retain(|p, _| follow.contains(p));
+            let _ = self.chat_tx.send(chat::Command::Follow(follow));
+        }
+        while let Ok(update) = self.chat_rx.try_recv() {
+            match update {
+                chat::Update::Chat(snap) => {
+                    if Some(&snap.path) == self.chat_path.as_ref() {
+                        self.chat_turns = snap.turns;
+                        self.chat_truncated = snap.truncated;
+                        self.confirm_delivered();
+                    }
+                }
+                chat::Update::Relays(path, relays) => {
+                    let from = self.state.claudes.iter().find(|c| c.transcript.as_ref() == Some(&path));
+                    if let Some(from) = from.map(|c| c.agent_name.clone()) {
+                        let list = relays
+                            .into_iter()
+                            .map(|r| Direct { ts: r.ts, from: from.clone(), to: r.to, text: r.text })
+                            .collect();
+                        self.relays.insert(path, list);
+                    }
+                }
             }
         }
     }

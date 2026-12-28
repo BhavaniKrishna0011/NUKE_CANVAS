@@ -1,15 +1,40 @@
 # Architecture — NUKE Canvas
 
-`nuke-desktop` is a single-binary native Rust desktop app built with `eframe` / `egui` (`glow` OpenGL backend, Wayland + X11). It has no embedded web server, HTML, or JavaScript.
+`nuke-desktop` is a native Rust desktop app (plus the `nuke-mcp` server binary) built with `eframe` / `egui` (`glow` OpenGL backend, Wayland + X11). It has no embedded web server, HTML, or JavaScript.
 
 ## Module Layout
 
-| File | Lines | Responsibility |
-|---|---:|---|
-| `src/main.rs` | ~23 | Configures `eframe::NativeOptions` (`vsync: false`, `app_id = "nuke"`, `1360×820`) and launches `NukeApp`. |
-| `src/proc_scan.rs` | ~1962 | Background `/proc` scanner, Claude/AGY process classification, session metadata & `.jsonl` transcript parsing, git status & shared-folder collision detection, subtree CPU/RAM metrics, sparkline history, and saved conversation listing. |
-| `src/board.rs` | ~614 | Persistent whiteboard data model (`BoardItem`), multi-board file storage under `/home/devils/NUKE/hub/`, atomic writes, corrupt-file backup, normalization, and image saving/copying. |
-| `src/app.rs` | ~5038 | `egui` UI, background scan channel, pan/zoom canvas, node/edge layout & rendering, Excalidraw-style editing, Inspector, Table view, `+ Claude` launcher, `History` modal, Open-in-Kitty, and Kill Session controls. |
+| File | Responsibility |
+|---|---|
+| `src/main.rs` | Window options and launch. |
+| `src/lib.rs` | What the app and `nuke-mcp` share: `board`, `room`, `inbox`. |
+| `src/board.rs` | `BoardItem`, board files, the hub lock, three-way merge, images. |
+| `src/room.rs` | The append-only room log. |
+| `src/inbox.rs` | Per-session message files and the channel command-line check. |
+| `src/bin/nuke-mcp.rs` | MCP server over stdio (`rmcp`): board and room tools, channel delivery. |
+| `src/chat.rs` | Transcript to conversation turns, followed incrementally on its own thread. |
+| `src/proc_scan.rs` | Background `/proc` scanner, session metadata, git status, metrics. |
+| `src/theme.rs` | Colour, type and spacing tokens; bundled Inter and JetBrains Mono. |
+| `src/app.rs` | App state, canvas, Inspector, Table, launcher, History, Kitty, Kill Session. |
+| `src/app/sidebar.rs`, `toolbar.rs`, `board_pane.rs`, `icons.rs` | Layout. |
+| `src/app/chat_view.rs`, `room_view.rs` | Conversation, message box, room, message lines. |
+| `src/app/board_io.rs` | Saver thread: locked merge, outside changes, room, sending. |
+
+## Sharing the hub
+
+```text
+  NUKE app ──┐                      ┌── nuke-mcp (one per Claude session)
+             │  hub/.lock (flock)   │
+             ├── board.json, boards/*.json, rooms/hub.jsonl ──┤
+             └── inbox/<claude pid>/*.json ──> channel event ─┘
+```
+
+- Every read-modify-write holds `hub/.lock`; board files are still written by tmp + rename.
+- The app remembers the board as last agreed with disk (`base_items`). A save merges `(base, mine, disk)` by item id: a change on one side wins, mine wins when both changed (`used_by` is united), deletions stay deleted. The same merge is applied to every undo and redo snapshot, so undo never removes an agent's post.
+- The saver thread watches file times and merges outside changes. One save is in flight at a time. Switching boards, renaming and quitting save directly.
+- A session is **Live** when its `claude` command line loads `server:nuke` and its `nuke-mcp` has made its inbox folder.
+- `nuke-mcp` negotiates a protocol version no newer than `2025-11-25`: Claude Code does not register a channel on `2026-07-28`.
+- It signs posts with the name in `~/.claude/sessions/<parent pid>.json`, else the working folder's name.
 
 ## Data Flow
 
@@ -39,7 +64,7 @@
 ## Key Subsystems
 
 ### 1. Non-Blocking Process Scanner (`src/proc_scan.rs`)
-- Runs inside a spawned worker thread triggered via `mpsc::Sender<()>`. The UI thread never blocks on `/proc` or disk I/O.
+- Runs inside a spawned worker thread triggered via `mpsc::Sender<()>`. Scanning never runs on the UI thread.
 - Reads `/proc/<pid>/stat`, `/proc/<pid>/cmdline`, and `/proc/<pid>/cwd`, skipping zombie/dead states (`Z`, `X`, `x`).
 - **Claude detection**:
   - Interactive sessions (`comm == "claude"`), excluding viewer TUIs (`agents`, `attach`, `logs`, `stop`, `rm`) that lack `~/.claude/sessions/<pid>.json`.
@@ -50,7 +75,7 @@
 - **Subtree metrics & awareness**: computes own and recursive subtree CPU/RAM totals, rolling 20-sample `cpu_hist` sparklines, cached git branch/dirty counts, and shared-folder collision warnings.
 
 ### 2. Persistent Board Storage (`src/board.rs`)
-- `BoardItem` enum (tagged JSON via `serde`): `Rect`, `Arrow`, `Pen`, `Text`, `Note`, `Image`.
+- `BoardItem` enum (tagged JSON via `serde`): `Rect`, `Arrow`, `Pen`, `Text`, `Note`, `Image`. `Note` has optional `author` and `to`; `Image` has `author` and `used_by`. Older files load unchanged.
 - `Rect` and `Note` carry an optional `pinned_node: Option<String>` field (`#[serde(default)]`) so they move automatically when their pinned live node is dragged.
 - **Atomic writes**: serializes to `<file>.tmp` and renames into place.
 - **Data safety**: if a non-empty board file fails JSON deserialization, it is copied to `*.corrupt-<timestamp>.json` before returning an empty vector.
@@ -72,5 +97,5 @@
   - `Kill Session` uses a timed confirm guard before sending `SIGTERM` or `SIGKILL`.
 
 ### 4. Testing
-- Pure unit tests live under `#[cfg(test)]` in `src/proc_scan.rs`, `src/board.rs`, and `src/app.rs`.
+- Unit tests sit beside the code under `#[cfg(test)]`, including transcript parsing, old board files, merge, two concurrent writers, the room log, the inbox and the read-only and waiting states.
 - Run with `cargo test`.

@@ -129,6 +129,8 @@ pub struct ClaudeInfo {
     pub transcript: Option<PathBuf>,
     /// Started with the `nuke` channel and its `nuke-mcp` is running: messages arrive.
     pub live: bool,
+    /// The name `nuke-mcp` signs this session's posts with.
+    pub agent_name: String,
     pub agys: Vec<AgyInfo>,
     pub other_children: Vec<ChildProc>,
 }
@@ -402,6 +404,7 @@ impl ProcScanner {
             let sub = subtree_map.get(cpid).cloned().unwrap_or_default();
             let running_cmd = active_running_cmd(&sub, session.status);
             let job_id = meta.as_ref().map(|m| m.job_id.clone()).unwrap_or_default();
+            let agent_name = if meta_name.is_empty() { basename(real_cwd) } else { meta_name.to_string() };
             claude_map.insert(
                 *cpid,
                 ClaudeInfo {
@@ -424,6 +427,7 @@ impl ProcScanner {
                     transcript,
                     live: nuke_desktop::inbox::loads_channel(&p.cmdline)
                         && nuke_desktop::inbox::dir_in(&nuke_desktop::board::hub_dir(), *cpid as u32).is_dir(),
+                    agent_name,
                     agys: Vec::new(),
                     other_children: Vec::new(),
                 },

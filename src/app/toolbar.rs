@@ -85,6 +85,9 @@ impl NukeApp {
                 }
             }
         }
+        if self.view == View::Room && self.tab != Tab::Table {
+            self.member_avatars(ui);
+        }
         self.toolbar_alerts(ui);
     }
 

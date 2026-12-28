@@ -3,6 +3,7 @@
 
 use chrono::DateTime;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,14 @@ pub const MAX_TURNS: usize = 200;
 pub struct Tool {
     pub name: String,
     pub detail: String,
+}
+
+/// A `SendMessage` call: one agent writing to another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relay {
+    pub ts: i64,
+    pub to: String,
+    pub text: String,
 }
 
 /// Something an agent put on the board through `nuke-mcp`.
@@ -50,6 +59,7 @@ pub struct Transcript {
     pub turns: Vec<Turn>,
     /// True once older turns were dropped to stay within `MAX_TURNS`.
     pub truncated: bool,
+    pub relays: Vec<Relay>,
 }
 
 impl Transcript {
@@ -161,6 +171,14 @@ impl Transcript {
                     let detail = summarize(&it["input"]);
                     let is_image = name.ends_with("__board_post_image");
                     let posted = is_image || name.ends_with("__board_post_note");
+                    if name == "SendMessage" {
+                        let field = |k: &str| it["input"][k].as_str().map(str::to_string);
+                        if let (Some(to), Some(text)) = (field("to"), field("message")) {
+                            self.relays.push(Relay { ts, to, text });
+                            let extra = self.relays.len().saturating_sub(MAX_TURNS);
+                            self.relays.drain(0..extra);
+                        }
+                    }
                     self.assistant_turn(ts, |_, tools, board| {
                         if posted {
                             board.push(BoardAction { tool_use_id: id, is_image, item_id: None });
@@ -265,31 +283,59 @@ pub struct Snapshot {
     pub truncated: bool,
 }
 
-/// Starts the reader thread. Send the transcript to follow (or `None`); receive a fresh
-/// snapshot whenever it grows. `wake` is called after each one.
-pub fn spawn_reader(wake: impl Fn() + Send + 'static) -> (Sender<Option<PathBuf>>, Receiver<Snapshot>) {
-    let (watch_tx, watch_rx) = mpsc::channel::<Option<PathBuf>>();
-    let (out_tx, out_rx) = mpsc::channel::<Snapshot>();
+pub enum Command {
+    /// The transcript shown as chat.
+    Open(Option<PathBuf>),
+    /// Every running session's transcript, watched for messages between agents.
+    Follow(Vec<PathBuf>),
+}
+
+pub enum Update {
+    Chat(Snapshot),
+    Relays(PathBuf, Vec<Relay>),
+}
+
+/// Starts the reader thread. `wake` is called after each update.
+pub fn spawn_reader(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Update>) {
+    let (watch_tx, watch_rx) = mpsc::channel::<Command>();
+    let (out_tx, out_rx) = mpsc::channel::<Update>();
     thread::spawn(move || {
-        let mut tail: Option<Tail> = None;
+        let mut open: Option<Tail> = None;
+        let mut followed: HashMap<PathBuf, (Tail, usize)> = HashMap::new();
         loop {
             let mut fresh = false;
             match watch_rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(next) => {
-                    tail = next.as_deref().map(Tail::new);
+                Ok(Command::Open(next)) => {
+                    open = next.as_deref().map(Tail::new);
                     fresh = true;
+                }
+                Ok(Command::Follow(paths)) => {
+                    followed.retain(|p, _| paths.contains(p));
+                    for p in paths {
+                        followed.entry(p.clone()).or_insert_with(|| (Tail::new(&p), 0));
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
-            let Some(t) = tail.as_mut() else { continue };
-            if t.poll() || fresh {
-                let snap = Snapshot {
-                    path: t.path.clone(),
-                    turns: Arc::new(t.transcript.turns.clone()),
-                    truncated: t.transcript.truncated,
-                };
-                if out_tx.send(snap).is_err() {
+            let mut out = Vec::new();
+            if let Some(t) = open.as_mut() {
+                if t.poll() || fresh {
+                    out.push(Update::Chat(Snapshot {
+                        path: t.path.clone(),
+                        turns: Arc::new(t.transcript.turns.clone()),
+                        truncated: t.transcript.truncated,
+                    }));
+                }
+            }
+            for (path, (tail, sent)) in &mut followed {
+                if tail.poll() && tail.transcript.relays.len() != *sent {
+                    *sent = tail.transcript.relays.len();
+                    out.push(Update::Relays(path.clone(), tail.transcript.relays.clone()));
+                }
+            }
+            for update in out {
+                if out_tx.send(update).is_err() {
                     return;
                 }
                 wake();
@@ -352,6 +398,15 @@ mod tests {
             })
             .collect();
         assert_eq!(got, [("also check phones", 0), ("from the app", 0), ("see this", 1)]);
+    }
+
+    #[test]
+    fn records_messages_sent_to_other_agents() {
+        let mut t = Transcript::default();
+        t.push_line(
+            r#"{"type":"assistant","timestamp":"2026-12-28T10:00:00Z","message":{"content":[{"type":"tool_use","id":"t","name":"SendMessage","input":{"to":"docs","message":"ready"}}]}}"#,
+        );
+        assert_eq!(t.relays, [Relay { ts: 1_798_452_000, to: "docs".into(), text: "ready".into() }]);
     }
 
     #[test]

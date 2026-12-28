@@ -1,6 +1,7 @@
 mod board_io;
 mod board_pane;
 mod chat_view;
+mod room_view;
 mod icons;
 mod sidebar;
 mod toolbar;
@@ -330,8 +331,8 @@ pub struct NukeApp {
     last_canvas_rect: Rect,
 
     // Conversation of the open session, read by `chat::spawn_reader`.
-    chat_tx: Sender<Option<std::path::PathBuf>>,
-    chat_rx: Receiver<chat::Snapshot>,
+    chat_tx: Sender<chat::Command>,
+    chat_rx: Receiver<chat::Update>,
     chat_path: Option<std::path::PathBuf>,
     chat_turns: std::sync::Arc<Vec<chat::Turn>>,
     chat_truncated: bool,
@@ -348,6 +349,16 @@ pub struct NukeApp {
     drafts: HashMap<i32, String>,
     attached: HashMap<i32, Vec<String>>,
     pending: Vec<chat_view::Pending>,
+
+    // The room, and messages between agents (see `room_view`).
+    room: std::sync::Arc<Vec<nuke_desktop::room::Record>>,
+    room_seen: usize,
+    room_loaded: bool,
+    room_draft: String,
+    relays: HashMap<std::path::PathBuf, Vec<room_view::Direct>>,
+    followed: Vec<std::path::PathBuf>,
+    /// Board lines show messages between agents instead of process ownership.
+    message_lines: bool,
 
     // Canvas camera
     pan: Vec2,
@@ -477,6 +488,13 @@ impl NukeApp {
             drafts: HashMap::new(),
             attached: HashMap::new(),
             pending: Vec::new(),
+            room: Default::default(),
+            room_seen: 0,
+            room_loaded: false,
+            room_draft: String::new(),
+            relays: HashMap::new(),
+            followed: Vec::new(),
+            message_lines: false,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
             initialized_fit: false,
@@ -558,12 +576,14 @@ impl NukeApp {
         if let Some(pid) = id.strip_prefix("claude-").and_then(|p| p.parse().ok()) {
             self.session_pid = Some(pid);
             self.view = View::Session;
+            self.message_lines = false;
             self.tab = Tab::Canvas;
         }
     }
 
     fn open_room(&mut self) {
         self.view = View::Room;
+        self.message_lines = true;
         self.tab = Tab::Canvas;
     }
 
@@ -2274,7 +2294,12 @@ impl NukeApp {
                 }
 
                 // 3. Process edges & nodes
-                self.paint_edges(&painter, rect);
+                if self.message_lines {
+                    self.paint_message_lines(&painter, rect);
+                } else {
+                    self.paint_edges(&painter, rect);
+                }
+                self.paint_drop_hint(&painter, rect);
                 self.paint_nodes(&painter, rect);
 
                 // 4. Foreground drawings (images, notes, arrows, pen, text)
@@ -3104,7 +3129,7 @@ impl NukeApp {
                     c,
                 );
             }
-            BoardItem::Note { w, text, color, font_size, .. } => {
+            BoardItem::Note { w, text, color, font_size, author, to, .. } => {
                 if editing_this {
                     return;
                 }
@@ -3114,8 +3139,24 @@ impl NukeApp {
                     self.world_to_screen(canvas_rect, wr.max),
                 );
                 let bc = if color.eq_ignore_ascii_case("#9aa0a6") { BORDER } else { parse_hex(color) };
-                painter.rect_filled(sr, Rounding::same(6.0 * self.zoom), SURFACE_RAISED);
-                painter.rect_stroke(sr, Rounding::same(6.0 * self.zoom), Stroke::new(1.4_f32, bc));
+                if let Some(to) = to {
+                    let pad = 22.0 * self.zoom;
+                    let card = Rect::from_min_max(sr.min - Vec2::new(0.0, pad), sr.max + Vec2::new(0.0, pad));
+                    painter.rect_filled(card, Rounding::same(12.0 * self.zoom), theme::NOTE_BG);
+                    painter.rect_stroke(card, Rounding::same(12.0 * self.zoom), Stroke::new(1.0_f32, theme::NOTE_BORDER));
+                    if self.zoom >= 0.85 {
+                        let from = author.as_deref().unwrap_or("you");
+                        let route = [from, " → ", to].concat();
+                        let small = FontId::proportional(12.0);
+                        let head = card.min + Vec2::new(9.0 * self.zoom, 6.0 * self.zoom);
+                        painter.text(head, Align2::LEFT_TOP, "Handoff note", theme::semibold(12.0), theme::NOTE_HEADING);
+                        let foot = card.left_bottom() + Vec2::new(9.0 * self.zoom, -6.0 * self.zoom);
+                        painter.text(foot, Align2::LEFT_BOTTOM, route, small, theme::NOTE_HEADING);
+                    }
+                } else {
+                    painter.rect_filled(sr, Rounding::same(6.0 * self.zoom), SURFACE_RAISED);
+                    painter.rect_stroke(sr, Rounding::same(6.0 * self.zoom), Stroke::new(1.4_f32, bc));
+                }
                 let g = painter.layout(
                     text.clone(),
                     FontId::proportional((*font_size * self.zoom).max(8.0)),
@@ -3136,10 +3177,13 @@ impl NukeApp {
                         tex.id(),
                         sr.shrink(1.5),
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        ON_ACCENT,
+                        Color32::WHITE, // a tint: white leaves the image as it is
                     );
                 }
                 painter.rect_stroke(sr, Rounding::same(6.0 * self.zoom), Stroke::new(1.3_f32, BORDER));
+                if let BoardItem::Image { author: Some(author), used_by, filename, .. } = item {
+                    paint_caption(painter, sr, self.zoom, filename, author, used_by.len());
+                }
             }
         }
     }
@@ -3258,6 +3302,23 @@ impl NukeApp {
         self.inline_edit = Some(edit);
     }
 
+    /// Shown until the board holds an image.
+    fn paint_drop_hint(&self, painter: &Painter, canvas: Rect) {
+        if self.items.iter().any(|i| matches!(i, BoardItem::Image { .. })) || canvas.width() < 360.0 {
+            return;
+        }
+        let r = Rect::from_min_max(canvas.max - Vec2::new(254.0, 78.0), canvas.max - Vec2::splat(14.0));
+        let dash = Stroke::new(1.5_f32, theme::EDGE);
+        let outline = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+        painter.extend(Shape::dashed_line(&outline, dash, 5.0, 4.0));
+        let line = |dy: f32, text: &str| {
+            let at = r.center() + Vec2::new(0.0, dy);
+            painter.text(at, Align2::CENTER_CENTER, text, FontId::proportional(12.5), TEXT_2);
+        };
+        line(-9.0, "Paste or drop an image.");
+        line(9.0, "Every agent can read it.");
+    }
+
     fn draw_zoom_controls(&mut self, ui: &mut Ui, rect: Rect) {
         egui::Area::new(egui::Id::new("zoom_controls"))
             .fixed_pos(Pos2::new(rect.left() + 14.0, rect.bottom() - 42.0))
@@ -3285,11 +3346,7 @@ impl NukeApp {
     fn draw_center(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().frame(egui::Frame::none().fill(BG_CHAT)).show(ctx, |ui| match self.view {
             View::Session => self.draw_session(ui),
-            View::Room => {
-                ui.centered_and_justified(|ui| {
-                    ui.label(egui::RichText::new("The room appears here.").color(TEXT_3));
-                });
-            }
+            View::Room => self.draw_room(ui),
         });
     }
 
@@ -3984,6 +4041,23 @@ fn is_killable_tag(tag: &str) -> bool {
     matches!(tag, "claude" | "agy-subagent" | "agy-cli" | "agy-ide")
 }
 
+/// Name, who posted it and how many sessions have read it, under an image.
+fn paint_caption(painter: &Painter, image: Rect, zoom: f32, name: &str, author: &str, used: usize) {
+    if zoom < 0.85 || image.width() < 160.0 {
+        return;
+    }
+    let bar = Rect::from_min_size(image.left_bottom(), Vec2::new(image.width(), 44.0));
+    painter.rect_filled(bar, Rounding::same(8.0), SURFACE);
+    let clip = painter.with_clip_rect(bar.shrink2(Vec2::new(12.0, 0.0)).with_max_x(bar.right() - 90.0));
+    let title = bar.left_top() + Vec2::new(12.0, 6.0);
+    clip.text(title, Align2::LEFT_TOP, name, theme::medium(13.0), TEXT);
+    let by = if author == "you" { "Pasted by you".to_string() } else { ["Posted by ", author].concat() };
+    clip.text(title + Vec2::new(0.0, 17.0), Align2::LEFT_TOP, by, FontId::proportional(12.0), TEXT_2);
+    let chip = ["Used by ", &used.to_string()].concat();
+    let at = bar.right_center() - Vec2::new(12.0, 0.0);
+    painter.text(at, Align2::RIGHT_CENTER, chip, FontId::proportional(12.0), TEXT_2);
+}
+
 fn push_undo_capped(
     undo_stack: &mut Vec<Vec<BoardItem>>,
     redo_stack: &mut Vec<Vec<BoardItem>>,
@@ -4387,6 +4461,13 @@ mod tests {
             drafts: HashMap::new(),
             attached: HashMap::new(),
             pending: Vec::new(),
+            room: Default::default(),
+            room_seen: 0,
+            room_loaded: false,
+            room_draft: String::new(),
+            relays: HashMap::new(),
+            followed: Vec::new(),
+            message_lines: false,
             chat_truncated: false,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,

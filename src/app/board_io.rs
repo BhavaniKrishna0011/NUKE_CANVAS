@@ -4,6 +4,7 @@
 use super::NukeApp;
 use crate::board::{self, BoardItem};
 use nuke_desktop::inbox;
+use nuke_desktop::room::{self, Kind, Record};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -13,12 +14,16 @@ pub enum Command {
     Watch(String),
     /// A message for the live session with this `claude` pid.
     Send { pid: u32, text: String },
+    /// Post to the room and hand it to the live sessions.
+    Say { text: String, live: Vec<u32> },
 }
 
 pub enum Reply {
     Synced { gen: u64, sent: Vec<BoardItem>, merged: Option<Vec<BoardItem>> },
     Changed,
     SendFailed { pid: u32, text: String },
+    Room(Vec<Record>),
+    Failed(String),
 }
 
 pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Reply>) {
@@ -28,11 +33,29 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Rep
         let dir = board::hub_dir();
         let mut watched = String::new();
         let mut seen = None;
+        let mut room_seen = None;
         loop {
+            let room_now = std::fs::metadata(room::file_in(&dir)).and_then(|m| m.modified()).ok();
+            if room_now != room_seen {
+                room_seen = room_now;
+                if out_tx.send(Reply::Room(room::read_in(&dir, None))).is_err() {
+                    return;
+                }
+                wake();
+            }
             let reply = match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Command::Send { pid, text }) => match inbox::post_in(&dir, pid, &text) {
                     Ok(()) => continue,
                     Err(_) => Reply::SendFailed { pid, text },
+                },
+                Ok(Command::Say { text, live }) => match room::post_in(&dir, "you", None, Kind::Text, &text, None) {
+                    Ok(_) => {
+                        for pid in live {
+                            let _ = inbox::post_in(&dir, pid, &["[#hub] ", &text].concat());
+                        }
+                        continue;
+                    }
+                    Err(e) => Reply::Failed(e),
                 },
                 Ok(Command::Watch(name)) => {
                     seen = board::modified_in(&dir, &name);
@@ -106,6 +129,15 @@ impl NukeApp {
         while let Ok(reply) = self.board_rx.try_recv() {
             match reply {
                 Reply::Changed => self.save_board(),
+                Reply::Room(records) => {
+                    // What was said before the app opened is not unread.
+                    if !self.room_loaded {
+                        self.room_loaded = true;
+                        self.room_seen = records.len();
+                    }
+                    self.room = std::sync::Arc::new(records);
+                }
+                Reply::Failed(e) => self.toast(["Not sent: ", &e].concat()),
                 Reply::SendFailed { pid, text } => {
                     let pid = pid as i32;
                     self.pending.retain(|p| !(p.pid == pid && p.text == text));

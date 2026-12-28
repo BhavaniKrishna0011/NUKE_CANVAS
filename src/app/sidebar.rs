@@ -138,11 +138,18 @@ impl NukeApp {
 
         heading(ui, "Room", 10.0);
         let room_on = self.view == View::Room;
+        let unread = self.unread_room();
         if row(ui, "Room: hub", 36.0, room_on, |ui, r| {
             let hash = Pos2::new(r.left() + 20.0, r.center().y);
             ui.painter().text(hash, Align2::CENTER_CENTER, "#", FontId::proportional(15.0), if room_on { ICON } else { TEXT_2 });
             let font = if room_on { theme::medium(13.0) } else { FontId::proportional(13.0) };
-            text_at(ui, Pos2::new(r.left() + 40.0, r.center().y), r.width() - 50.0, "hub", font, TEXT);
+            text_at(ui, Pos2::new(r.left() + 40.0, r.center().y), r.width() - 70.0, "hub", font, TEXT);
+            if unread > 0 {
+                let badge = Rect::from_center_size(Pos2::new(r.right() - 20.0, r.center().y), Vec2::new(22.0, 18.0));
+                ui.painter().rect_filled(badge, Rounding::same(9.0), ACCENT);
+                let n = unread.min(99).to_string();
+                ui.painter().text(badge.center(), Align2::CENTER_CENTER, n, theme::semibold(12.0), theme::ON_ACCENT);
+            }
         })
         .clicked()
         {

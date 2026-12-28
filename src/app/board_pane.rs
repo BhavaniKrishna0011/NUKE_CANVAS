@@ -39,12 +39,32 @@ impl NukeApp {
                         }
                         self.tool_overflow(ui);
                         ui.allocate_ui(Vec2::new(124.0, 32.0), |ui| self.tool_row(ui));
+                        ui.add_space(4.0);
+                        self.line_mode(ui);
                     });
                 });
             });
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_BOARD))
             .show_inside(ui, |ui| self.draw_canvas(ui));
+    }
+
+    /// **Messages** / **Processes**: which lines the board draws. Last added is leftmost.
+    fn line_mode(&mut self, ui: &mut Ui) {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().interact_size.y = 26.0;
+            for (label, on) in [("Processes", false), ("Messages", true)] {
+                let picked = self.message_lines == on;
+                let fill = if picked { theme::SEGMENT_ON } else { theme::FILL_CONTROL };
+                let text = egui::RichText::new(label).size(12.0).color(if picked { TEXT } else { TEXT_2 });
+                let resp = ui.add(egui::Button::new(text).fill(fill).stroke(egui::Stroke::NONE));
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, picked, label));
+                if resp.clicked() {
+                    self.message_lines = on;
+                }
+            }
+        });
     }
 
     fn board_menu(&mut self, ui: &mut Ui) {
