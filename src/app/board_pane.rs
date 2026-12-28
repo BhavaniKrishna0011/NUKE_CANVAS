@@ -231,6 +231,8 @@ impl NukeApp {
                 self.fit_view(self.last_canvas_rect);
             }
             if ui.button("Auto-arrange processes").clicked() {
+                self.layout.clear();
+                self.card_rects.clear();
                 self.auto_layout(true);
                 self.fit_view(self.last_canvas_rect);
             }

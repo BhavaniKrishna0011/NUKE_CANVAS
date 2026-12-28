@@ -5,6 +5,7 @@ mod chat_view;
 mod room_view;
 mod icons;
 mod launch;
+mod layout;
 mod sidebar;
 mod toolbar;
 
@@ -373,6 +374,8 @@ pub struct NukeApp {
     cards_fitted: bool,
     /// The first read of the cards has arrived.
     cards_loaded: bool,
+    /// Where the person dragged things (see `layout`).
+    layout: layout::Layout,
     /// What the last live launch has to say.
     launch_rx: Option<Receiver<String>>,
 
@@ -517,6 +520,7 @@ impl NukeApp {
             card_rects: HashMap::new(),
             cards_fitted: false,
             cards_loaded: false,
+            layout: layout::Layout::open(crate::board::hub_dir().join("layout.json")),
             cards_tx,
             cards_rx,
             launch_rx: None,
@@ -982,7 +986,22 @@ impl NukeApp {
         self.graph_edges = edges;
     }
 
+    /// Conversation-based, so a resumed session finds its old place under a new pid.
+    fn layout_key(&self, node_id: &str) -> String {
+        for c in &self.state.claudes {
+            let Some(session) = c.transcript.as_ref().and_then(|t| t.file_stem()) else { continue };
+            for kind in ["claude-", "children-"] {
+                if node_id == [kind, &c.pid.to_string()].concat() {
+                    return [kind, &session.to_string_lossy()].concat();
+                }
+            }
+        }
+        node_id.to_string()
+    }
+
     fn auto_layout(&mut self, force: bool) {
+        let placed: HashSet<String> =
+            if force { HashSet::new() } else { self.node_positions.keys().cloned().collect() };
         let col_x = [24.0, 200.0, 460.0];
         let gap_y = 56.0;
 
@@ -1027,6 +1046,15 @@ impl NukeApp {
         };
         if force || !self.node_positions.contains_key("root") {
             self.node_positions.insert("root".to_string(), Pos2::new(col_x[0], root_y));
+        }
+
+        for node in &self.graph_nodes {
+            if placed.contains(&node.id) {
+                continue;
+            }
+            if let Some(at) = self.layout.get(&self.layout_key(&node.id)) {
+                self.node_positions.insert(node.id.clone(), at);
+            }
         }
     }
 
@@ -2787,6 +2815,10 @@ impl NukeApp {
                         let prev = self.node_positions.get(&id).copied().unwrap_or(orig);
                         let delta = np - prev;
                         self.node_positions.insert(id.clone(), np);
+                        if delta != Vec2::ZERO {
+                            let key = self.layout_key(&id);
+                            self.layout.set(key, np);
+                        }
                         // Move any Rect/Note pinned to this node right along with it
                         if delta.x != 0.0 || delta.y != 0.0 {
                             for it in &mut self.items {
@@ -3617,6 +3649,9 @@ impl eframe::App for NukeApp {
         self.poll_scan();
         self.poll_board();
         self.poll_cards();
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.layout.flush();
+        }
         self.poll_launch();
         self.sync_chat();
         let focused = ctx.input(|i| i.focused);
@@ -4603,6 +4638,7 @@ mod tests {
             card_rects: HashMap::new(),
             cards_fitted: false,
             cards_loaded: false,
+            layout: layout::Layout::default(),
             cards_tx: mpsc::channel().0,
             cards_rx: mpsc::channel().1,
             launch_rx: None,

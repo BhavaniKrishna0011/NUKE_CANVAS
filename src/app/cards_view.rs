@@ -227,6 +227,13 @@ impl NukeApp {
         let left = if left.is_finite() { left } else { 40.0 };
         let bottom = nodes.iter().fold(0.0_f32, |low, r| low.max(r.bottom()));
         let size = Vec2::new(CARD_WIDTH + 28.0, 150.0);
+        // Cards with a saved place first, so new ones are put clear of them.
+        for shown in &self.cards {
+            let id = shown.card.id();
+            if let Some(at) = self.layout.get(&["card:", &id].concat()) {
+                self.card_rects.entry(id).or_insert(Rect::from_min_size(at, size));
+            }
+        }
         for i in 0..self.cards.len() {
             let id = self.cards[i].card.id();
             if self.card_rects.contains_key(&id) {
@@ -242,6 +249,8 @@ impl NukeApp {
                 }
                 spot = Rect::from_min_size(next, size);
             }
+            // Saved even if never dragged, so cards do not swap places after a restart.
+            self.layout.set(["card:", &id].concat(), spot.min);
             self.card_rects.insert(id, spot);
         }
     }
@@ -289,6 +298,8 @@ impl NukeApp {
             let response = area
                 .show(&ctx, |ui| {
                     ui.set_clip_rect(to_screen.inverse() * canvas_rect);
+                    // Selectable text would swallow drags that start on it.
+                    ui.style_mut().interaction.selectable_labels = false;
                     egui::Frame::none()
                         .fill(SURFACE)
                         .stroke(Stroke::new(1.0_f32, SEPARATOR))
@@ -304,6 +315,9 @@ impl NukeApp {
                 })
                 .response;
             hovered |= response.contains_pointer();
+            if response.dragged() {
+                self.layout.set(["card:", &id].concat(), response.rect.min);
+            }
             self.card_rects.insert(id, response.rect);
         }
         if let Some(id) = dismiss {
