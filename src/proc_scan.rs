@@ -127,6 +127,8 @@ pub struct ClaudeInfo {
     pub session: ClaudeSession,
     /// The exact `.jsonl` for this session id; `None` rather than a guess.
     pub transcript: Option<PathBuf>,
+    /// Started with the `nuke` channel and its `nuke-mcp` is running: messages arrive.
+    pub live: bool,
     pub agys: Vec<AgyInfo>,
     pub other_children: Vec<ChildProc>,
 }
@@ -420,6 +422,8 @@ impl ProcScanner {
                     collisions: Vec::new(),
                     session,
                     transcript,
+                    live: nuke_desktop::inbox::loads_channel(&p.cmdline)
+                        && nuke_desktop::inbox::dir_in(&nuke_desktop::board::hub_dir(), *cpid as u32).is_dir(),
                     agys: Vec::new(),
                     other_children: Vec::new(),
                 },

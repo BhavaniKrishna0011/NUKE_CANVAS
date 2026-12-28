@@ -97,7 +97,7 @@ impl Transcript {
             }
         }
         let origin = obj.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str);
-        // Channel messages arrive as meta records, so they are let through by their tag.
+        // Channel messages may be meta records, so they are let through by their tag.
         let channel = content.and_then(Value::as_str).and_then(channel_body);
         if let Some(body) = channel {
             self.turns.push(Turn::User { ts, text: body, images: 0 });
@@ -131,6 +131,7 @@ impl Transcript {
             _ => return,
         }
         let text = text.trim().to_string();
+        let text = channel_body(&text).unwrap_or(text);
         // Slash-command and hook wrappers are XML-ish records, not something the person typed.
         let wrapper = ["<command-", "<local-command", "<system-reminder", "<task-notification", "[Request interrupted"]
             .iter()

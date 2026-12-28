@@ -3,6 +3,7 @@
 
 use super::NukeApp;
 use crate::board::{self, BoardItem};
+use nuke_desktop::inbox;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -10,11 +11,14 @@ use std::time::Duration;
 pub enum Command {
     Sync { gen: u64, name: String, base: Vec<BoardItem>, mine: Vec<BoardItem> },
     Watch(String),
+    /// A message for the live session with this `claude` pid.
+    Send { pid: u32, text: String },
 }
 
 pub enum Reply {
     Synced { gen: u64, sent: Vec<BoardItem>, merged: Option<Vec<BoardItem>> },
     Changed,
+    SendFailed { pid: u32, text: String },
 }
 
 pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Reply>) {
@@ -26,6 +30,10 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Rep
         let mut seen = None;
         loop {
             let reply = match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Command::Send { pid, text }) => match inbox::post_in(&dir, pid, &text) {
+                    Ok(()) => continue,
+                    Err(_) => Reply::SendFailed { pid, text },
+                },
                 Ok(Command::Watch(name)) => {
                     seen = board::modified_in(&dir, &name);
                     watched = name;
@@ -98,6 +106,12 @@ impl NukeApp {
         while let Ok(reply) = self.board_rx.try_recv() {
             match reply {
                 Reply::Changed => self.save_board(),
+                Reply::SendFailed { pid, text } => {
+                    let pid = pid as i32;
+                    self.pending.retain(|p| !(p.pid == pid && p.text == text));
+                    self.drafts.insert(pid, text);
+                    self.toast("Not sent: the session is no longer listening.".to_string());
+                }
                 Reply::Synced { gen, sent, merged } => {
                     if gen != self.board_gen {
                         continue;

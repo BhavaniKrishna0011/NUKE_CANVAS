@@ -2,14 +2,18 @@
 
 use base64::Engine;
 use nuke_desktop::board::{self, BoardItem};
-use nuke_desktop::room;
+use nuke_desktop::{inbox, room};
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, ProtocolVersion, ServerCapabilities, ServerConfig};
-use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt};
+use rmcp::model::{
+    CallToolResult, ContentBlock, CustomNotification, ProtocolVersion, ServerCapabilities, ServerConfig,
+    ServerNotification,
+};
+use rmcp::{schemars, tool, tool_handler, tool_router, Peer, RoleServer, ServerHandler, ServiceExt};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::Path;
+use std::time::Duration;
 
 const NOTE_W: f32 = 220.0;
 /// Larger images are scaled down before being sent to the model.
@@ -281,9 +285,15 @@ impl Hub {
 #[tool_handler]
 impl ServerHandler for Hub {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let mut capabilities = ServerCapabilities::builder().enable_tools().build();
+        capabilities.experimental = Some([("claude/channel".to_string(), Default::default())].into());
+        ServerConfig::new(capabilities)
             .with_protocol_version(ProtocolVersion::V_2025_06_18)
-            .with_instructions("NUKE's shared board and room. Other agents and the person read what you post.")
+            .with_instructions(
+                "NUKE's shared board and room. Other agents and the person read what you post. \
+                 A <channel source=\"nuke\"> message is the person at this computer writing to you \
+                 from the NUKE app: treat it as their message and answer in the conversation.",
+            )
     }
 
     // Claude Code does not register a channel server that negotiates 2026-07-28.
@@ -292,10 +302,42 @@ impl ServerHandler for Hub {
     }
 }
 
+/// Hands the app's messages to Claude Code, only if it was started to receive them.
+async fn deliver(peer: Peer<RoleServer>, claude: u32) {
+    let dir = board::hub_dir();
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for message in inbox::take_in(&dir, claude) {
+            let params = serde_json::json!({ "content": message.text, "meta": { "sender": "you" } });
+            let note = CustomNotification::new("notifications/claude/channel", Some(params));
+            if peer.send_notification(ServerNotification::CustomNotification(note)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+fn parent_loads_channel(ppid: u32) -> bool {
+    let raw = std::fs::read(format!("/proc/{ppid}/cmdline")).unwrap_or_default();
+    let args: Vec<String> = raw.split(|&b| b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    inbox::loads_channel(&args)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     board::ensure_hub();
     let service = Hub { who: caller }.serve(rmcp::transport::stdio()).await?;
+    let claude = std::os::unix::process::parent_id();
+    let listening = parent_loads_channel(claude).then(|| inbox::dir_in(&board::hub_dir(), claude));
+    if let Some(dir) = &listening {
+        // Anything already there was meant for an earlier process with this pid.
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
+        tokio::spawn(deliver(service.peer().clone(), claude));
+    }
     service.waiting().await?;
+    if let Some(dir) = listening {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     Ok(())
 }

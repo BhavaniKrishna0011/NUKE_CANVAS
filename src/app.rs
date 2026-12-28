@@ -344,6 +344,11 @@ pub struct NukeApp {
     board_busy: bool,
     board_again: bool,
 
+    // Message box state per session pid.
+    drafts: HashMap<i32, String>,
+    attached: HashMap<i32, Vec<String>>,
+    pending: Vec<chat_view::Pending>,
+
     // Canvas camera
     pan: Vec2,
     zoom: f32,
@@ -469,6 +474,9 @@ impl NukeApp {
             board_gen: 0,
             board_busy: false,
             board_again: false,
+            drafts: HashMap::new(),
+            attached: HashMap::new(),
+            pending: Vec::new(),
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
             initialized_fit: false,
@@ -1045,9 +1053,9 @@ impl NukeApp {
                         y: (origin.y - h * 0.5).round(),
                         w: w.round(),
                         h: h.round(),
-                                        author: Some("you".into()),
-                                        used_by: Vec::new(),
-                                    });
+                        author: Some("you".into()),
+                        used_by: Vec::new(),
+                    });
                     self.selection = Some(Selection::Item(id));
                     self.save_board();
                     self.toast(format!("Saved {fname}"));
@@ -1150,9 +1158,9 @@ impl NukeApp {
                         y: (origin.y - h * 0.5 + idx as f32 * 24.0).round(),
                         w: w.round(),
                         h: h.round(),
-                                        author: Some("you".into()),
-                                        used_by: Vec::new(),
-                                    });
+                        author: Some("you".into()),
+                        used_by: Vec::new(),
+                    });
                     self.selection = Some(Selection::Item(id));
                     self.save_board();
                     self.toast(format!("Saved {fname}"));
@@ -1534,7 +1542,7 @@ impl NukeApp {
                                         if !s.last_prompt.is_empty() {
                                             ui.label(egui::RichText::new(&s.last_prompt).size(12.0).color(TEXT_2));
                                         }
-                                    });
+                    });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui
                                             .add(egui::Button::new(egui::RichText::new("Open").color(ON_ACCENT).size(12.0)).fill(ACCENT))
@@ -1543,7 +1551,7 @@ impl NukeApp {
                                         {
                                             to_resume = Some((s.cwd.clone(), s.session_id.clone()));
                                         }
-                                    });
+                    });
                                 });
                             });
                         ui.add_space(4.0);
@@ -1891,7 +1899,7 @@ impl NukeApp {
                                         for ln in &c.session.tail_lines {
                                             ui.label(egui::RichText::new(ln).monospace().size(12.0).color(TEXT_2));
                                         }
-                                    });
+                    });
                             });
                     }
                     if !c.session.recent_actions.is_empty() {
@@ -2472,9 +2480,9 @@ impl NukeApp {
                         color: self.color_hex.clone(),
                         font_size: 13.5,
                         pinned_node: None,
-                                        author: Some("you".into()),
+                        author: Some("you".into()),
                                         to: None,
-                                    });
+                    });
                     self.selection = Some(Selection::Item(id.clone()));
                     self.inline_edit = Some(InlineEdit {
                         item_id: id,
@@ -3391,7 +3399,7 @@ impl NukeApp {
                                         if ui.add(egui::Button::new(egui::RichText::new("×").color(TEXT_2).size(12.0)).frame(false)).on_hover_text("Cancel").clicked() {
                                             self.confirm_kill = None;
                                         }
-                                    });
+                    });
                                 } else if ui.add(egui::Button::new(egui::RichText::new("Kill").color(ACCENT).size(12.0)).frame(false)).clicked() {
                                     self.confirm_kill = Some((p.pid, Instant::now() + Duration::from_secs(5)));
                                 }
@@ -4376,6 +4384,9 @@ mod tests {
             board_gen: 0,
             board_busy: false,
             board_again: false,
+            drafts: HashMap::new(),
+            attached: HashMap::new(),
+            pending: Vec::new(),
             chat_truncated: false,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,

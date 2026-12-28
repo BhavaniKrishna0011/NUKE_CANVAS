@@ -1,17 +1,38 @@
 //! The centre column for one session: messages, live status, waiting banner, message box.
 
 use super::icons::{self, Icon};
-use super::{short_name, NukeApp};
+use super::{board_io, short_name, NukeApp};
+use crate::board::BoardItem;
 use crate::chat::{Tool, Turn};
 use crate::proc_scan::{AgentStatus, ClaudeInfo};
 use crate::theme::{self, ACCENT, BG_CHAT, BORDER, SEPARATOR, SURFACE, TEXT, TEXT_2, TEXT_3, WAIT};
 use chrono::{Local, TimeZone};
+use std::time::{Duration, Instant};
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Align, Align2, FontId, Layout, Margin, Rect, Rounding, Sense, Stroke, Ui, Vec2};
+use egui::{Align, Align2, FontId, Key, Layout, Margin, Modifiers, Rect, Rounding, Sense, Stroke, Ui, Vec2};
 
 const COLUMN: f32 = 640.0;
 const BODY: f32 = 15.0;
 const BODY_COLOR: egui::Color32 = egui::Color32::from_rgb(0xe6, 0xe6, 0xea);
+
+/// A message handed to a session that its transcript does not show yet.
+pub struct Pending {
+    pub pid: i32,
+    pub text: String,
+    pub sent: Instant,
+}
+
+/// After this long without appearing in the transcript a message counts as lost.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(45);
+/// Marks an attached board image inside a message.
+const ATTACH: &str = "[From the board] ";
+
+/// Splits a sent message into its attachment lines and the rest.
+pub fn split_attachments(text: &str) -> (Vec<&str>, String) {
+    let attached = text.lines().filter_map(|l| l.strip_prefix(ATTACH)).collect();
+    let body = text.lines().filter(|l| !l.starts_with(ATTACH)).collect::<Vec<_>>().join("\n");
+    (attached, body.trim().to_string())
+}
 
 /// Whether the message box can send, and what it says when it cannot.
 #[derive(Debug, PartialEq, Eq)]
@@ -234,6 +255,7 @@ impl NukeApp {
             if Some(&snap.path) == self.chat_path.as_ref() {
                 self.chat_turns = snap.turns;
                 self.chat_truncated = snap.truncated;
+                self.confirm_delivered();
             }
         }
     }
@@ -279,7 +301,13 @@ impl NukeApp {
         let mut show: Option<String> = None;
         for (i, turn) in turns.iter().enumerate() {
             match turn {
-                Turn::User { text, images, .. } => user_bubble(ui, text, *images),
+                Turn::User { text, images, .. } => {
+                    let (attached, body) = split_attachments(text);
+                    for line in attached {
+                        self.attachment_card(ui, line);
+                    }
+                    user_bubble(ui, &body, *images);
+                }
                 Turn::Assistant { text, tools, board, .. } => {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 10.0;
@@ -306,7 +334,95 @@ impl NukeApp {
         if let Some(id) = show {
             self.show_on_board(&id);
         }
+        self.pending_messages(ui, c);
         self.live_status(ui, c);
+    }
+
+    fn confirm_delivered(&mut self) {
+        let Some(pid) = self.current_claude().map(|c| c.pid) else { return };
+        // Each transcript turn confirms at most one pending message.
+        let mut seen: Vec<bool> = vec![false; self.chat_turns.len()];
+        let turns = self.chat_turns.clone();
+        self.pending.retain(|p| {
+            if p.pid != pid {
+                return true;
+            }
+            let after = Local::now().timestamp() - p.sent.elapsed().as_secs() as i64 - 5;
+            let hit = turns.iter().enumerate().find(|(i, t)| {
+                !seen[*i] && matches!(t, Turn::User { ts, text, .. } if *text == p.text && (*ts == 0 || *ts >= after))
+            });
+            match hit {
+                Some((i, _)) => {
+                    seen[i] = true;
+                    false
+                }
+                None => true,
+            }
+        });
+    }
+
+    fn pending_messages(&mut self, ui: &mut Ui, c: &ClaudeInfo) {
+        let mut retry = None;
+        let mine: Vec<(usize, String, bool)> = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.pid == c.pid)
+            .map(|(i, p)| (i, p.text.clone(), p.sent.elapsed() > DELIVERY_TIMEOUT))
+            .collect();
+        for (i, text, late) in mine {
+            let (attached, body) = split_attachments(&text);
+            for line in attached {
+                self.attachment_card(ui, line);
+            }
+            ui.scope(|ui| {
+                ui.set_opacity(0.6);
+                user_bubble(ui, &body, 0);
+            });
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                if !late {
+                    ui.label(egui::RichText::new("Sending…").size(12.0).color(TEXT_3));
+                } else if ui.button("Put back in the box").clicked() {
+                    retry = Some(i);
+                } else {
+                    ui.label(egui::RichText::new("Not seen by the session yet.").size(12.0).color(theme::WAIT_TEXT));
+                }
+            });
+        }
+        if let Some(i) = retry {
+            let p = self.pending.remove(i);
+            self.drafts.insert(p.pid, p.text);
+        }
+    }
+
+    /// A small card above the bubble for an attached board image: `<path> (item <id>)`.
+    fn attachment_card(&mut self, ui: &mut Ui, line: &str) {
+        let (path, id) = line.rsplit_once(" (item ").map_or((line, ""), |(p, i)| (p, i.trim_end_matches(')')));
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        let item = self.items.iter().find(|it| it.id() == id).cloned();
+        let tex = item.and_then(|it| self.ensure_image_texture(ui.ctx(), &it));
+        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+            egui::Frame::none()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0_f32, SEPARATOR))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if let Some(tex) = tex {
+                            let size = tex.size_vec2();
+                            let size = size * (40.0 / size.max_elem()).min(1.0);
+                            ui.add(egui::Image::new((tex.id(), size)).rounding(Rounding::same(8.0)));
+                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(egui::RichText::new(name).size(13.0).color(TEXT));
+                            ui.label(egui::RichText::new("From the board").size(12.0).color(TEXT_2));
+                        });
+                    });
+                });
+        });
     }
 
     /// The card for something this agent posted. Returns true when **Show** is clicked.
@@ -412,7 +528,7 @@ impl NukeApp {
 
     fn composer(&mut self, ui: &mut Ui, c: &ClaudeInfo) {
         self.waiting_banner(ui, c);
-        let state = composer_state(false, c.session.status);
+        let state = composer_state(c.live, c.session.status);
         egui::Frame::none()
             .fill(SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER))
@@ -440,8 +556,145 @@ impl NukeApp {
                             self.open_in_kitty(c.pid, &c.cwd, true);
                         }
                     });
+                } else {
+                    self.message_box(ui, c);
                 }
             });
+    }
+}
+
+impl NukeApp {
+    fn message_box(&mut self, ui: &mut Ui, c: &ClaudeInfo) {
+        let id = egui::Id::new(("message", c.pid));
+        let mut draft = self.drafts.remove(&c.pid).unwrap_or_default();
+        let attached = self.attached.entry(c.pid).or_default().clone();
+        for item_id in &attached {
+            let name = self.items.iter().find(|i| i.id() == item_id).and_then(|i| match i {
+                BoardItem::Image { filename, .. } => Some(filename.clone()),
+                _ => None,
+            });
+            let Some(name) = name else { continue };
+            let chip = egui::Button::new(egui::RichText::new([name.as_str(), "  ✕"].concat()).size(12.0));
+            if ui.add(chip).on_hover_text("Remove attachment").clicked() {
+                self.attached.entry(c.pid).or_default().retain(|i| i != item_id);
+            }
+        }
+        // Enter sends; Shift+Enter is left to the text field for a new line.
+        let focused = ui.memory(|m| m.has_focus(id));
+        let enter = focused && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
+        let hint = ["Message ", &short_name(&c.display_name)].concat();
+        ui.add(
+            egui::TextEdit::multiline(&mut draft)
+                .id(id)
+                .frame(false)
+                .font(FontId::proportional(BODY))
+                .hint_text(hint)
+                .desired_rows(1)
+                .desired_width(f32::INFINITY),
+        );
+        let mut send = enter;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            self.attach_menu(ui, c.pid);
+            self.mention_menu(ui, c.pid, &mut draft);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+                ui.painter().circle_filled(r.center(), 16.0, ACCENT);
+                icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(16.0)), Icon::Send, theme::ON_ACCENT);
+                send |= icons::finish(ui, resp, "Send", 16.0).on_hover_text("Send (Enter)").clicked();
+                ui.label(egui::RichText::new("Arrives while it works").size(12.0).color(TEXT_3));
+            });
+        });
+        let attached = self.attached.get(&c.pid).cloned().unwrap_or_default();
+        if send && (!draft.trim().is_empty() || !attached.is_empty()) {
+            let mut text = draft.trim().to_string();
+            for item_id in attached {
+                let path = self.items.iter().find(|i| i.id() == item_id).and_then(BoardItem::resolved_image_path);
+                if let Some(path) = path {
+                    text.push('\n');
+                    text.push_str(ATTACH);
+                    text.push_str(&path.to_string_lossy());
+                    text.push_str(" (item ");
+                    text.push_str(&item_id);
+                    text.push(')');
+                }
+            }
+            let text = text.trim().to_string();
+            let _ = self.board_tx.send(board_io::Command::Send { pid: c.pid as u32, text: text.clone() });
+            self.pending.push(Pending { pid: c.pid, text, sent: Instant::now() });
+            self.attached.remove(&c.pid);
+            draft.clear();
+        }
+        // A failed send may have put text back while this frame ran.
+        self.drafts.entry(c.pid).or_insert(draft);
+    }
+
+    /// `+`: attach an image that is on the board, or the one on the clipboard.
+    fn attach_menu(&mut self, ui: &mut Ui, pid: i32) {
+        let images: Vec<(String, String)> = self
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                BoardItem::Image { id, filename, .. } => Some((id.clone(), filename.clone())),
+                _ => None,
+            })
+            .collect();
+        let resp = ui.menu_button(egui::RichText::new("+").size(18.0).color(TEXT_2), |ui| {
+            ui.set_min_width(220.0);
+            if ui.button("Paste image from clipboard").clicked() {
+                let before = self.items.len();
+                self.paste_from_clipboard(self.last_canvas_rect, None);
+                if let Some(BoardItem::Image { id, .. }) = self.items.get(before) {
+                    let id = id.clone();
+                    self.attached.entry(pid).or_default().push(id);
+                }
+                ui.close_menu();
+            }
+            ui.separator();
+            if images.is_empty() {
+                ui.label(egui::RichText::new("No images on this board").color(TEXT_3));
+            }
+            for (id, name) in images.iter().rev().take(12) {
+                if ui.button(name).clicked() {
+                    let list = self.attached.entry(pid).or_default();
+                    if !list.contains(id) {
+                        list.push(id.clone());
+                    }
+                    ui.close_menu();
+                }
+            }
+        });
+        resp.response.on_hover_text("Attach an image");
+    }
+
+    /// `@`: mention another agent.
+    fn mention_menu(&mut self, ui: &mut Ui, pid: i32, draft: &mut String) {
+        let others: Vec<String> = self
+            .state
+            .claudes
+            .iter()
+            .filter(|c| c.pid != pid)
+            .map(|c| short_name(&c.display_name))
+            .collect();
+        let resp = ui.menu_button(egui::RichText::new("@").size(16.0).color(TEXT_2), |ui| {
+            if others.is_empty() {
+                ui.label(egui::RichText::new("No other sessions").color(TEXT_3));
+            }
+            for name in &others {
+                if ui.button(name).clicked() {
+                    if !draft.is_empty() && !draft.ends_with(' ') {
+                        draft.push(' ');
+                    }
+                    draft.push('@');
+                    draft.push_str(name);
+                    draft.push(' ');
+                    ui.close_menu();
+                }
+            }
+        });
+        resp.response.on_hover_text("Mention an agent");
     }
 }
 
@@ -454,6 +707,13 @@ mod tests {
         assert_eq!(composer_state(false, AgentStatus::Waiting), Composer::ReadOnly);
         assert_eq!(composer_state(true, AgentStatus::Waiting), Composer::Live { waiting: true });
         assert_eq!(composer_state(true, AgentStatus::Working), Composer::Live { waiting: false });
+    }
+
+    #[test]
+    fn attachments_are_split_from_the_message() {
+        let (a, body) = split_attachments("look\n[From the board] /h/images/a.png (item img-1)");
+        assert_eq!(a, ["/h/images/a.png (item img-1)"]);
+        assert_eq!(body, "look");
     }
 
     #[test]
