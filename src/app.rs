@@ -8,6 +8,7 @@ mod room_view;
 mod icons;
 mod launch;
 mod mpv;
+mod player;
 mod layout;
 mod sidebar;
 mod toolbar;
@@ -379,6 +380,7 @@ pub struct NukeApp {
     cards_loaded: bool,
     previews: files::Previews,
     docs: docs::Docs,
+    player: Option<player::Player>,
     composer_paste: PasteDetector,
     /// Where the person dragged things (see `layout`).
     layout: layout::Layout,
@@ -528,6 +530,7 @@ impl NukeApp {
             cards_loaded: false,
             previews: Default::default(),
             docs: Default::default(),
+            player: None,
             composer_paste: Default::default(),
             layout: layout::Layout::open(crate::board::hub_dir().join("layout.json")),
             cards_tx,
@@ -2401,7 +2404,7 @@ impl NukeApp {
                 }
 
                 // Zoom with scroll wheel (cursor-centered)
-                let over_card = self.draw_cards(ui, rect);
+                let over_card = self.draw_cards(ui, rect) | self.draw_board_player(ui, rect);
                 if resp.hovered() || over_card {
                     let scroll = ctx.input(|i| i.raw_scroll_delta.y);
                     if scroll.abs() > 0.1 {
@@ -3164,7 +3167,13 @@ impl NukeApp {
                 continue;
             };
             let z = self.zoom;
-            let nr = Rect::from_min_size(self.world_to_screen(canvas_rect, *wp), n.size * z);
+            let mut nr = Rect::from_min_size(self.world_to_screen(canvas_rect, *wp), n.size * z);
+            // Zoomed out, the tag grows to fit its name at 12 px.
+            if z < 0.85 {
+                let title = painter.layout_no_wrap(ellipsize(&n.title, TAG_CHARS), theme::medium(12.0), TEXT);
+                nr.max.x = nr.max.x.max(nr.left() + 28.0 * z + title.size().x + 8.0);
+                nr = Rect::from_center_size(nr.center(), Vec2::new(nr.width(), nr.height().max(18.0)));
+            }
             if !nr.intersects(canvas_rect) {
                 continue;
             }
@@ -3197,16 +3206,14 @@ impl NukeApp {
                     painter.circle_filled(dot, 2.5 * z, TEXT_3);
                 }
             }
-            // Below 12 px the label is hidden rather than shrunk.
+            // Never smaller than 12 px.
             let size = (13.0 * z.min(1.2)).max(12.0);
-            if z < 0.85 {
-                continue;
-            }
             let title = ellipsize(&n.title, TAG_CHARS);
             let font = if matches!(n.kind, NodeKind::Claude(_)) { theme::medium(size) } else { FontId::proportional(size) };
             let col = if matches!(n.kind, NodeKind::Claude(_)) { TEXT } else { theme::ICON };
             let drawn = painter.text(Pos2::new(nr.left() + 28.0 * z, nr.center().y), Align2::LEFT_CENTER, title, font, col);
-            if let Some(word) = n.meta_status.as_ref().and_then(|(st, lbl)| tag_word(*st, lbl)) {
+            // Zoomed out there is only room for the name.
+            if let Some(word) = n.meta_status.as_ref().filter(|_| z >= 0.85).and_then(|(st, lbl)| tag_word(*st, lbl)) {
                 painter.text(
                     Pos2::new(drawn.right() + 4.0 * z, nr.center().y),
                     Align2::LEFT_CENTER,
@@ -3638,6 +3645,7 @@ impl eframe::App for NukeApp {
         self.poll_scan();
         self.poll_board();
         self.poll_cards();
+        self.watch_focus(ctx);
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.layout.flush();
         }
@@ -4629,6 +4637,7 @@ mod tests {
             cards_loaded: false,
             previews: Default::default(),
             docs: Default::default(),
+            player: None,
             composer_paste: Default::default(),
             layout: layout::Layout::default(),
             cards_tx: mpsc::channel().0,

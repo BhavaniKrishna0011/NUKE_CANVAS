@@ -1,6 +1,7 @@
 //! Markdown files opened from a link, each in its own tab beside the board.
 
 use super::chat_view::markdown;
+use super::player::Place;
 use super::{NukeApp, Tab};
 use crate::theme::{self, BG_BOARD, TEXT, TEXT_2, TEXT_3};
 use egui::{Margin, Ui, Vec2};
@@ -21,8 +22,25 @@ pub struct Doc {
 #[derive(Default)]
 pub struct Docs {
     open: Vec<Doc>,
-    /// The tab showing; `None` is the board itself.
-    active: Option<usize>,
+    active: Showing,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Showing {
+    #[default]
+    Board,
+    Doc(usize),
+    Video,
+}
+
+impl Docs {
+    pub(super) fn show_board(&mut self) {
+        self.active = Showing::Board;
+    }
+
+    pub(super) fn show_video(&mut self) {
+        self.active = Showing::Video;
+    }
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -63,7 +81,7 @@ impl NukeApp {
             docs.open.len() - 1
         });
         load(&mut docs.open[i], ctx);
-        docs.active = Some(i);
+        docs.active = Showing::Doc(i);
         self.tab = Tab::Canvas;
         self.board_open = true;
     }
@@ -77,10 +95,14 @@ impl NukeApp {
                 doc.reading = None;
             }
         }
-        if self.docs.open.is_empty() {
+        let video = self.player.as_ref().filter(|p| p.place == Place::Tab).map(|p| p.name());
+        if video.is_none() && self.docs.active == Showing::Video {
+            self.docs.active = Showing::Board;
+        }
+        if self.docs.open.is_empty() && video.is_none() {
             return false;
         }
-        let (mut pick, mut close) = (None, None);
+        let (mut pick, mut close, mut stop) = (None, None, false);
         egui::TopBottomPanel::top("doc_tabs")
             .frame(egui::Frame::none().fill(BG_BOARD).inner_margin(Margin::symmetric(12.0, 6.0)))
             .show_inside(ui, |ui| {
@@ -92,39 +114,63 @@ impl NukeApp {
                             let fill = if on { theme::SEGMENT_ON } else { theme::FILL_CONTROL };
                             ui.add(egui::Button::new(text).fill(fill).min_size(Vec2::new(0.0, 28.0)))
                         };
-                        if tab(ui, "Board", self.docs.active.is_none()).clicked() {
-                            pick = Some(None);
+                        if tab(ui, "Board", self.docs.active == Showing::Board).clicked() {
+                            pick = Some(Showing::Board);
+                        }
+                        let cross = || {
+                            egui::Button::new(egui::RichText::new("×").size(16.0).color(TEXT_3))
+                                .frame(false)
+                                .min_size(Vec2::splat(28.0))
+                        };
+                        if let Some(video) = &video {
+                            ui.add_space(8.0);
+                            if tab(ui, video, self.docs.active == Showing::Video).clicked() {
+                                pick = Some(Showing::Video);
+                            }
+                            stop = ui.add(cross()).on_hover_text("Close video").clicked();
                         }
                         for (i, doc) in self.docs.open.iter().enumerate() {
                             ui.add_space(8.0);
-                            let resp = tab(ui, &name(&doc.path), self.docs.active == Some(i));
+                            let resp = tab(ui, &name(&doc.path), self.docs.active == Showing::Doc(i));
                             if resp.on_hover_text(doc.path.to_string_lossy()).clicked() {
-                                pick = Some(Some(i));
+                                pick = Some(Showing::Doc(i));
                             }
-                            let x = egui::Button::new(egui::RichText::new("×").size(16.0).color(TEXT_3))
-                                .frame(false)
-                                .min_size(Vec2::splat(28.0));
-                            if ui.add(x).on_hover_text("Close tab").clicked() {
+                            if ui.add(cross()).on_hover_text("Close tab").clicked() {
                                 close = Some(i);
                             }
                         }
                     });
                 });
             });
-        if let Some(i) = close {
+        if stop {
+            self.player = None;
+            self.docs.active = Showing::Board;
+        } else if let Some(i) = close {
             self.docs.open.remove(i);
             self.docs.active = match self.docs.active {
-                Some(a) if a == i => None,
-                Some(a) if a > i => Some(a - 1),
+                Showing::Doc(a) if a == i => Showing::Board,
+                Showing::Doc(a) if a > i => Showing::Doc(a - 1),
                 other => other,
             };
         } else if let Some(active) = pick {
             self.docs.active = active;
-            if let Some(doc) = active.and_then(|i| self.docs.open.get_mut(i)) {
-                load(doc, ui.ctx());
+            if let Showing::Doc(i) = active {
+                if let Some(doc) = self.docs.open.get_mut(i) {
+                    load(doc, ui.ctx());
+                }
             }
         }
-        let Some(doc) = self.docs.active.and_then(|i| self.docs.open.get(i)) else { return false };
+        let i = match self.docs.active {
+            Showing::Board => return false,
+            Showing::Video => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(BG_BOARD).inner_margin(Margin::symmetric(24.0, 16.0)))
+                    .show_inside(ui, |ui| self.draw_tab_player(ui));
+                return true;
+            }
+            Showing::Doc(i) => i,
+        };
+        let Some(doc) = self.docs.open.get(i) else { return false };
         // Links inside a document are relative to its folder.
         let folder = doc.path.parent().map_or_else(Default::default, |p| p.to_string_lossy().into_owned());
         let mut follow = None;

@@ -1,5 +1,6 @@
 //! Files an agent sent with `SendUserFile`: a card per file, with a preview made off the UI thread.
 
+use super::player::Place;
 use super::NukeApp;
 use crate::theme::{self, SEPARATOR, SURFACE, TEXT, TEXT_2};
 use egui::{Margin, Rounding, Stroke, TextureHandle, Ui};
@@ -95,7 +96,8 @@ fn size_label(bytes: u64) -> String {
     }
 }
 
-fn open(path: &Path) {
+/// Hands `path` to the desktop's default app.
+pub(super) fn open(path: &Path) {
     let (program, target) = match kind(path) {
         // The system's PDF handler may be a notes app that cannot open outside its vault.
         Kind::Pdf if Path::new("/usr/bin/evince").exists() => ("evince", path),
@@ -133,6 +135,9 @@ impl NukeApp {
             Preview::Ready { bytes: Some(b), texture } => (size_label(*b), texture.clone(), true),
             Preview::Ready { bytes: None, .. } => ("File not found".to_string(), None, false),
         };
+        // Videos play inside NUKE when libmpv is there.
+        let plays = there && kind(&path) == Kind::Video && NukeApp::can_play();
+        let (mut place, mut external) = (None, false);
         egui::Frame::none()
             .fill(SURFACE)
             .stroke(Stroke::new(1.0_f32, SEPARATOR))
@@ -146,22 +151,50 @@ impl NukeApp {
                     let size = size * (ui.available_width() / size.x).min(220.0 / size.y).min(1.0);
                     let image = egui::Image::new((tex.id(), size)).rounding(Rounding::same(8.0)).sense(egui::Sense::click());
                     if ui.add(image).on_hover_text("Open").clicked() {
-                        open(&path);
+                        match plays {
+                            true => place = Some(Place::Board),
+                            false => external = true,
+                        }
                     }
                 }
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.set_width(ui.available_width() - 110.0);
+                        ui.set_width(ui.available_width() - if plays { 130.0 } else { 110.0 });
                         ui.add(egui::Label::new(egui::RichText::new(name).font(theme::medium(13.0)).color(TEXT)).truncate());
                         ui.label(egui::RichText::new(detail).size(12.0).color(TEXT_2));
                     });
-                    let label = if kind(&path) == Kind::Other { "Show folder" } else { "Open" };
-                    if there && ui.button(label).clicked() {
-                        open(&path);
+                    if plays {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if ui.button("Open").clicked() {
+                            place = Some(Place::Board);
+                        }
+                        ui.menu_button("More", |ui| {
+                            ui.set_min_width(200.0);
+                            if ui.button("Open in new tab").clicked() {
+                                place = Some(Place::Tab);
+                                ui.close_menu();
+                            }
+                            if ui.button("Open in external player").clicked() {
+                                external = true;
+                                ui.close_menu();
+                            }
+                        })
+                        .response
+                        .on_hover_text("More ways to open");
+                    } else {
+                        let label = if kind(&path) == Kind::Other { "Show folder" } else { "Open" };
+                        if there && ui.button(label).clicked() {
+                            external = true;
+                        }
                     }
                 });
             });
+        if let Some(place) = place {
+            self.play_video(ui.ctx(), &path, place);
+        } else if external {
+            open(&path);
+        }
     }
 }
 

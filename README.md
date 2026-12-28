@@ -12,6 +12,9 @@ A file a session sends (`SendUserFile`) appears as a card with its size, a previ
 
 Paths of `.md` files in a reply or in `# hub` are links. Clicking one opens a reader in a tab beside the board; **×** closes it.
 
+## Videos
+**Open** on a video card plays it on the board; the menu beside it has **Open in new tab** and **Open in external player** (your default app). One video plays at a time, and sound carries on while NUKE is in the background. This uses the system's `libmpv.so.2`; without it, videos only open externally.
+
 ## Live cards
 Agents put things in front of you with `show` (and remove them with `dismiss`). Each card floats on the board like a process tag, with a line to the session that made it. Drag it where you like; it pans and zooms with the canvas. Where you drag cards and process tags is kept in `hub/layout.json`; **Auto-arrange processes** forgets it. One file each in `hub/cards/`.
 
