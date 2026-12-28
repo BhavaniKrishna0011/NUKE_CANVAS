@@ -700,13 +700,7 @@ impl NukeApp {
 
         for (ci, c) in s.claudes.iter().enumerate() {
             let cid = format!("claude-{}", c.pid);
-            let (foot, foot_is_running) = if let Some(cmd) = &c.running_cmd {
-                (format!("▶ {cmd}"), true)
-            } else if !c.session.last_prompt.is_empty() {
-                (c.session.last_prompt.clone(), false)
-            } else {
-                (c.session.latest_action.clone(), false)
-            };
+            let (foot, foot_is_running) = claude_node_footer(c);
             let status_lbl = fmt_status_label(c.session.status, c.session.status_duration_secs);
             let meta_git = c
                 .git
@@ -3971,14 +3965,33 @@ fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
     section_box(ui, "Prompt", if a.prompt.is_empty() { &a.cmdline } else { &a.prompt });
 }
 
+fn claude_node_footer(c: &ClaudeInfo) -> (String, bool) {
+    if c.session.status == AgentStatus::Waiting {
+        let wf = c.session.waiting_for.trim();
+        let text = if wf.is_empty() {
+            "WAITING".to_string()
+        } else {
+            format!("WAITING: {wf}")
+        };
+        return (text, false);
+    }
+    if let Some(cmd) = &c.running_cmd {
+        (format!("▶ {cmd}"), true)
+    } else if !c.session.last_prompt.is_empty() {
+        (c.session.last_prompt.clone(), false)
+    } else {
+        (c.session.latest_action.clone(), false)
+    }
+}
+
 fn kv_row(ui: &mut Ui, k: &str, v: &str) {
     kv_row_colored(ui, k, v, TEXT);
 }
 
 fn kv_row_colored(ui: &mut Ui, k: &str, v: &str, color: Color32) {
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         ui.add_sized([68.0, 16.0], egui::Label::new(egui::RichText::new(k).monospace().size(11.0).color(DIM)));
-        ui.label(egui::RichText::new(v).monospace().size(11.0).color(color));
+        ui.add(egui::Label::new(egui::RichText::new(v).monospace().size(11.0).color(color)).wrap());
     });
 }
 
@@ -4832,5 +4845,82 @@ mod tests {
         let _ = run_frame(&mut app);
         assert_eq!(app.pan, Vec2::new(123.0, -45.0));
         assert_eq!(app.zoom, 0.77);
+    }
+
+    #[test]
+    fn claude_node_footer_prioritizes_waiting_over_running_and_prompt() {
+        let mut c = mk_claude(1, AgentStatus::Waiting, None);
+        c.running_cmd = Some("sleep 60".into());
+        c.session.last_prompt = "fix the tests".into();
+        c.session.latest_action = "Bash".into();
+        c.session.waiting_for = "permission to run cargo test".into();
+        assert_eq!(
+            claude_node_footer(&c),
+            ("WAITING: permission to run cargo test".to_string(), false)
+        );
+
+        c.session.waiting_for = "   ".into();
+        assert_eq!(claude_node_footer(&c), ("WAITING".to_string(), false));
+
+        c.session.status = AgentStatus::Working;
+        assert_eq!(
+            claude_node_footer(&c),
+            ("▶ sleep 60".to_string(), true)
+        );
+
+        c.running_cmd = None;
+        assert_eq!(
+            claude_node_footer(&c),
+            ("fix the tests".to_string(), false)
+        );
+
+        c.session.last_prompt.clear();
+        assert_eq!(claude_node_footer(&c), ("Bash".to_string(), false));
+    }
+
+    #[test]
+    fn kv_row_wraps_long_paths_without_widening_side_panel() {
+        let ctx = egui::Context::default();
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let long_path = "/home/devils/NUKE/nuke-desktop/.claude/worktrees/very-long-worktree-directory-name-for-wrapping-test";
+        let mut panel_w = 0.0_f32;
+        let mut row_h = 0.0_f32;
+
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_input, |ctx| {
+                let resp = egui::SidePanel::right("inspector_wrap_test")
+                    .resizable(true)
+                    .default_width(300.0)
+                    .width_range(240.0..=520.0)
+                    .frame(
+                        egui::Frame::none()
+                            .fill(BG_BAR)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .inner_margin(egui::Margin::same(12.0)),
+                    )
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            let r = ui.vertical(|ui| {
+                                kv_row(ui, "CWD", long_path);
+                            });
+                            row_h = r.response.rect.height();
+                        });
+                    });
+                panel_w = resp.response.rect.width();
+            });
+        }
+
+        assert!(
+            panel_w <= 305.0,
+            "SidePanel widened to {panel_w} instead of wrapping value"
+        );
+        assert!(
+            row_h > 20.0,
+            "Expected wrapped multi-line kv_row height > 20.0, got {row_h}"
+        );
     }
 }

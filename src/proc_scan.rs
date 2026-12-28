@@ -385,6 +385,7 @@ impl ProcScanner {
                 }
             }
             let sub = subtree_map.get(cpid).cloned().unwrap_or_default();
+            let running_cmd = active_running_cmd(&sub, session.status);
             claude_map.insert(
                 *cpid,
                 ClaudeInfo {
@@ -399,7 +400,7 @@ impl ProcScanner {
                     total_mem_mb: sub.total_mem_mb,
                     cpu_hist: self.cpu_hist.get(cpid).cloned().unwrap_or_default(),
                     terminal,
-                    running_cmd: sub.running_cmd,
+                    running_cmd,
                     git: None,
                     collisions: Vec::new(),
                     session,
@@ -447,6 +448,7 @@ impl ProcScanner {
             let sub = subtree_map.get(apid).cloned().unwrap_or_default();
             let status = infer_agy_status(last_activity_epoch, sub.total_cpu_pct, now);
             let status_duration_secs = last_activity_epoch.map(|t| (now - t).max(0.0));
+            let running_cmd = active_running_cmd(&sub, status);
 
             let agy = AgyInfo {
                 pid: *apid,
@@ -463,7 +465,7 @@ impl ProcScanner {
                 cpu_hist: self.cpu_hist.get(apid).cloned().unwrap_or_default(),
                 status,
                 status_duration_secs,
-                running_cmd: sub.running_cmd,
+                running_cmd,
                 git: None,
                 collisions: Vec::new(),
                 prompt,
@@ -789,6 +791,16 @@ struct SubtreeMetrics {
     total_cpu_pct: f32,
     total_mem_mb: f32,
     running_cmd: Option<String>,
+    running_cmd_cpu_pct: f32,
+}
+
+fn active_running_cmd(metrics: &SubtreeMetrics, status: AgentStatus) -> Option<String> {
+    let cmd = metrics.running_cmd.as_ref()?;
+    if metrics.running_cmd_cpu_pct > 0.5 || status == AgentStatus::Working {
+        Some(cmd.clone())
+    } else {
+        None
+    }
 }
 
 fn is_shell_wrapper(comm: &str) -> bool {
@@ -886,12 +898,18 @@ fn compute_subtree_metrics(
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| pid_a.cmp(pid_b))
         })
-        .map(|(_, p)| format_running_cmd(&p.cmdline, &p.comm));
+        .map(|(_, p)| (format_running_cmd(&p.cmdline, &p.comm), p.cpu_pct));
+
+    let (running_cmd, running_cmd_cpu_pct) = match best_leaf {
+        Some((cmd, cpu)) => (Some(cmd), cpu),
+        None => (None, 0.0),
+    };
 
     SubtreeMetrics {
         total_cpu_pct: (total_cpu.min(9999.0) * 10.0).round() / 10.0,
         total_mem_mb: (total_mem * 10.0).round() / 10.0,
-        running_cmd: best_leaf,
+        running_cmd,
+        running_cmd_cpu_pct,
     }
 }
 
@@ -1824,5 +1842,47 @@ mod tests {
         assert!((m_agy.total_cpu_pct - 93.0).abs() < 0.05);
         assert!((m_agy.total_mem_mb - 390.0).abs() < 0.05);
         assert_eq!(m_agy.running_cmd.as_deref(), Some("cargo build"));
+    }
+
+    #[test]
+    fn active_running_cmd_requires_active_cpu_or_working_status() {
+        let mut raw_map = HashMap::new();
+        raw_map.insert(10, mk_raw(10, 1, "claude", &["claude"], 0.0, 100.0));
+        raw_map.insert(11, mk_raw(11, 10, "sleep", &["sleep", "60"], 0.0, 2.0));
+        let mut children_map: HashMap<i32, Vec<i32>> = HashMap::new();
+        children_map.insert(10, vec![11]);
+        let agent_pids: HashSet<i32> = [10].into_iter().collect();
+
+        let idle_sleep = compute_subtree_metrics(10, &raw_map, &children_map, &agent_pids);
+        assert_eq!(idle_sleep.running_cmd.as_deref(), Some("sleep 60"));
+        // 0% CPU leaf: hidden for Idle/Waiting/Unknown, shown only when Working (I/O-blocked build)
+        assert_eq!(active_running_cmd(&idle_sleep, AgentStatus::Idle), None);
+        assert_eq!(active_running_cmd(&idle_sleep, AgentStatus::Waiting), None);
+        assert_eq!(active_running_cmd(&idle_sleep, AgentStatus::Unknown), None);
+        assert_eq!(
+            active_running_cmd(&idle_sleep, AgentStatus::Working).as_deref(),
+            Some("sleep 60")
+        );
+
+        // Threshold boundary: 0.5% is not > 0.5%, 0.6% is active even when Idle
+        let at_threshold = SubtreeMetrics {
+            total_cpu_pct: 0.5,
+            total_mem_mb: 10.0,
+            running_cmd: Some("tail -f log".into()),
+            running_cmd_cpu_pct: 0.5,
+        };
+        assert_eq!(active_running_cmd(&at_threshold, AgentStatus::Idle), None);
+
+        let above_threshold = SubtreeMetrics {
+            running_cmd_cpu_pct: 0.6,
+            ..at_threshold
+        };
+        assert_eq!(
+            active_running_cmd(&above_threshold, AgentStatus::Idle).as_deref(),
+            Some("tail -f log")
+        );
+
+        let no_cmd = SubtreeMetrics::default();
+        assert_eq!(active_running_cmd(&no_cmd, AgentStatus::Working), None);
     }
 }
