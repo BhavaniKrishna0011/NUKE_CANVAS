@@ -1,3 +1,8 @@
+mod board_pane;
+mod icons;
+mod sidebar;
+mod toolbar;
+
 use crate::board::{self, BoardItem};
 use crate::proc_scan::{
     list_saved_claude_sessions, AgentStatus, ClaudeInfo, ProcScanner, SavedClaudeSession,
@@ -14,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::theme::{
-    self, ACCENT, BG_BOARD, BG_SIDEBAR, BORDER, EDGE, LINK, OK, ON_ACCENT, SURFACE,
+    self, ACCENT, BG_BOARD, BG_CHAT, BG_SIDEBAR, BORDER, EDGE, LINK, OK, ON_ACCENT, SURFACE,
     SURFACE_RAISED, TEXT, TEXT_2, TEXT_3, WAIT,
 };
 
@@ -22,6 +27,13 @@ use crate::theme::{
 enum Tab {
     Canvas,
     Table,
+}
+
+/// What the centre column shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Session,
+    Room,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +45,7 @@ enum Tool {
     Pen,
     Text,
     Eraser,
+    Note,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,19 +72,12 @@ struct FlowNode {
     id: String,
     kind: NodeKind,
     title: String,
-    sub: String,
     meta_status: Option<(AgentStatus, String)>,
     meta_git: Option<(String, usize, bool)>,
-    meta_ctx: Option<String>,
-    foot: String,
-    foot_is_running: bool,
     badge: &'static str,
     accent: Color32,
-    has_in: bool,
-    has_out: bool,
     parent_id: Option<String>,
     size: Vec2,
-    cpu_hist: Vec<f32>,
 }
 
 #[derive(Clone)]
@@ -310,7 +316,15 @@ pub struct NukeApp {
     tool: Tool,
     color_hex: String,
     stroke_width: f32,
+    /// Session details popover (click the title or Ctrl+I).
     show_inspector: bool,
+    show_item_props: bool,
+    view: View,
+    session_pid: Option<i32>,
+    sidebar_search: String,
+    board_open: bool,
+    board_full: bool,
+    last_canvas_rect: Rect,
 
     // Canvas camera
     pan: Vec2,
@@ -412,7 +426,14 @@ impl NukeApp {
             tool: Tool::Select,
             color_hex: theme::SWATCHES[0].to_string(),
             stroke_width: 2.0,
-            show_inspector: true,
+            show_inspector: false,
+            show_item_props: true,
+            view: View::Session,
+            session_pid: None,
+            sidebar_search: String::new(),
+            board_open: true,
+            board_full: false,
+            last_canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(560.0, 700.0)),
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
             initialized_fit: false,
@@ -471,6 +492,96 @@ impl NukeApp {
         app
     }
 
+    fn board_visible(&self) -> bool {
+        self.tab == Tab::Canvas && (self.board_open || self.board_full)
+    }
+
+    fn current_claude(&self) -> Option<&ClaudeInfo> {
+        self.state.claudes.iter().find(|c| Some(c.pid) == self.session_pid)
+    }
+
+    fn selected_node_id(&self) -> Option<String> {
+        match &self.selection {
+            Some(Selection::Node(id)) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Selects a process node; a Claude node also opens its conversation.
+    fn select_node(&mut self, id: &str) {
+        self.selected_items.clear();
+        self.selection = Some(Selection::Node(id.to_string()));
+        self.pending_center_node = Some(id.to_string());
+        if let Some(pid) = id.strip_prefix("claude-").and_then(|p| p.parse().ok()) {
+            self.session_pid = Some(pid);
+            self.view = View::Session;
+            self.tab = Tab::Canvas;
+        }
+    }
+
+    fn open_room(&mut self) {
+        self.view = View::Room;
+        self.tab = Tab::Canvas;
+    }
+
+    /// Keeps the chat pointed at a live session, preferring one that needs you.
+    fn ensure_session(&mut self) {
+        if self.current_claude().is_some() {
+            return;
+        }
+        let next = self
+            .state
+            .claudes
+            .iter()
+            .find(|c| c.session.status == AgentStatus::Waiting)
+            .or_else(|| self.state.claudes.first())
+            .map(|c| c.pid);
+        self.session_pid = next;
+    }
+
+    fn toggle_board(&mut self) {
+        self.board_open = !(self.board_open || self.board_full);
+        self.board_full = false;
+    }
+
+    fn toggle_table(&mut self) {
+        self.tab = if self.tab == Tab::Table { Tab::Canvas } else { Tab::Table };
+    }
+
+    fn toggle_launcher(&mut self) {
+        self.launcher.open = !self.launcher.open;
+        self.launcher.status.clear();
+    }
+
+    fn toggle_inspector(&mut self) {
+        self.show_inspector = !self.show_inspector;
+    }
+
+    /// Window-wide shortcuts. They are consumed so the board's number keys never see them.
+    fn handle_app_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let hit = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
+        if hit(Key::Backslash) {
+            self.toggle_board();
+        }
+        if hit(Key::Num3) {
+            self.toggle_table();
+        }
+        if hit(Key::I) {
+            self.toggle_inspector();
+        }
+        if hit(Key::N) {
+            self.toggle_launcher();
+        }
+        if !ctx.wants_keyboard_input() && self.inline_edit.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.show_inspector {
+                self.show_inspector = false;
+            } else {
+                self.board_full = false;
+            }
+        }
+    }
+
     fn toast(&mut self, msg: impl Into<String>) {
         self.clipboard_note_toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
     }
@@ -491,7 +602,7 @@ impl NukeApp {
     }
 
     fn flush_inspector_undo_if_stale(&mut self) {
-        let active_id = if self.show_inspector && self.tab == Tab::Canvas {
+        let active_id = if self.show_item_props && self.board_visible() {
             match &self.selection {
                 Some(Selection::Item(id)) => Some(id.as_str()),
                 _ => None,
@@ -651,6 +762,7 @@ impl NukeApp {
             }
             self.state = s;
             self.scan_in_flight = false;
+            self.ensure_session();
             self.rebuild_graph();
             self.auto_layout(false);
         }
@@ -664,52 +776,32 @@ impl NukeApp {
         nodes.push(FlowNode {
             id: "root".to_string(),
             kind: NodeKind::Root,
-            title: format!("Laptop · {}", s.hostname),
-            sub: format!("{} procs · load {:.2}", s.total_procs, s.loadavg[0]),
+            title: s.hostname.clone(),
             meta_status: None,
             meta_git: None,
-            meta_ctx: None,
-            foot: format!("{:.1}/{:.1}G RAM", s.memory.used_gb, s.memory.total_gb),
-            foot_is_running: false,
             badge: "HOST",
             accent: TEXT_2,
-            has_in: false,
-            has_out: true,
             parent_id: None,
-            size: Vec2::new(236.0, 78.0),
-            cpu_hist: Vec::new(),
+            size: tag_size(&format!("{}", s.hostname), 36.0),
         });
 
         for (ci, c) in s.claudes.iter().enumerate() {
             let cid = format!("claude-{}", c.pid);
-            let (foot, foot_is_running) = claude_node_footer(c);
             let status_lbl = fmt_status_label(c.session.status, c.session.status_duration_secs);
             let meta_git = c
                 .git
                 .as_ref()
                 .map(|g| (g.branch.clone(), g.dirty_count, !c.collisions.is_empty()));
-            let meta_ctx = c
-                .session
-                .usage
-                .as_ref()
-                .map(|u| fmt_ctx_tokens(u.context_tokens()));
             nodes.push(FlowNode {
                 id: cid.clone(),
                 kind: NodeKind::Claude(ci),
-                title: c.display_name.clone(),
-                sub: format!("{} · {:.1}% · {:.0}M", c.pid, c.total_cpu_pct, c.total_mem_mb),
+                title: short_name(&c.display_name),
                 meta_status: Some((c.session.status, status_lbl)),
                 meta_git,
-                meta_ctx,
-                foot,
-                foot_is_running,
                 badge: "C",
                 accent: ACCENT,
-                has_in: true,
-                has_out: true,
                 parent_id: None,
-                size: Vec2::new(276.0, 100.0),
-                cpu_hist: c.cpu_hist.clone(),
+                size: tag_size(&tag_text(&short_name(&c.display_name), c.session.status, c.session.status_duration_secs), 36.0),
             });
             edges.push(FlowEdge {
                 from: "root".to_string(),
@@ -722,13 +814,6 @@ impl NukeApp {
 
             for (ai, a) in c.agys.iter().enumerate() {
                 let aid = format!("agy-{}", a.pid);
-                let (foot, foot_is_running) = if let Some(cmd) = &a.running_cmd {
-                    (format!("▶ {cmd}"), true)
-                } else if !a.latest_action.is_empty() {
-                    (a.latest_action.clone(), false)
-                } else {
-                    (a.prompt.clone(), false)
-                };
                 let status_lbl = fmt_status_label(a.status, a.status_duration_secs);
                 let meta_git = a
                     .git
@@ -738,19 +823,12 @@ impl NukeApp {
                     id: aid.clone(),
                     kind: NodeKind::AgySub(ci, ai),
                     title: a.display_name.clone(),
-                    sub: format!("{} · {:.1}% · {:.0}M", a.pid, a.total_cpu_pct, a.total_mem_mb),
                     meta_status: Some((a.status, status_lbl)),
                     meta_git,
-                    meta_ctx: None,
-                    foot,
-                    foot_is_running,
                     badge: "A",
                     accent: LINK,
-                    has_in: true,
-                    has_out: false,
                     parent_id: Some(cid.clone()),
-                    size: Vec2::new(276.0, 100.0),
-                    cpu_hist: a.cpu_hist.clone(),
+                    size: tag_size(&tag_text(&a.display_name, a.status, a.status_duration_secs), 32.0),
                 });
                 edges.push(FlowEdge {
                     from: cid.clone(),
@@ -764,30 +842,16 @@ impl NukeApp {
 
             if !c.other_children.is_empty() {
                 let gid = format!("children-{}", c.pid);
-                let names = c
-                    .other_children
-                    .iter()
-                    .take(2)
-                    .map(|x| x.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                nodes.push(FlowNode {
+                    nodes.push(FlowNode {
                     id: gid.clone(),
                     kind: NodeKind::Children(ci),
-                    title: format!("MCP & Wrappers ({})", c.other_children.len()),
-                    sub: names,
+                    title: format!("{} MCP & wrappers", c.other_children.len()),
                     meta_status: None,
                     meta_git: None,
-                    meta_ctx: None,
-                    foot: String::new(),
-                    foot_is_running: false,
                     badge: "MCP",
                     accent: TEXT_2,
-                    has_in: true,
-                    has_out: false,
                     parent_id: Some(cid.clone()),
-                    size: Vec2::new(236.0, 62.0),
-                    cpu_hist: Vec::new(),
+                    size: tag_size(&format!("{} MCP & wrappers", c.other_children.len()), 32.0),
                 });
                 edges.push(FlowEdge {
                     from: cid,
@@ -803,11 +867,6 @@ impl NukeApp {
         for (oi, a) in s.orphan_agys.iter().enumerate() {
             let is_ide = a.role == "ide-hub";
             let oid = format!("agy-{}", a.pid);
-            let (foot, foot_is_running) = if let Some(cmd) = &a.running_cmd {
-                (format!("▶ {cmd}"), true)
-            } else {
-                (a.cwd.clone(), false)
-            };
             let status_lbl = fmt_status_label(a.status, a.status_duration_secs);
             let meta_git = a
                 .git
@@ -817,19 +876,12 @@ impl NukeApp {
                 id: oid.clone(),
                 kind: NodeKind::AgyOrphan(oi),
                 title: a.display_name.clone(),
-                sub: format!("{} · {:.1}% · {:.0}M", a.pid, a.total_cpu_pct, a.total_mem_mb),
                 meta_status: Some((a.status, status_lbl)),
                 meta_git,
-                meta_ctx: None,
-                foot,
-                foot_is_running,
                 badge: if is_ide { "IDE" } else { ">_" },
                 accent: if is_ide { TEXT_2 } else { TEXT_2 },
-                has_in: true,
-                has_out: false,
                 parent_id: None,
-                size: Vec2::new(276.0, 100.0),
-                cpu_hist: a.cpu_hist.clone(),
+                size: tag_size(&tag_text(&a.display_name, a.status, a.status_duration_secs), 32.0),
             });
             edges.push(FlowEdge {
                 from: "root".to_string(),
@@ -846,8 +898,8 @@ impl NukeApp {
     }
 
     fn auto_layout(&mut self, force: bool) {
-        let col_x = [80.0, 400.0, 770.0];
-        let gap_y = 136.0;
+        let col_x = [24.0, 200.0, 460.0];
+        let gap_y = 56.0;
 
         let mid_ids: Vec<String> = self
             .graph_nodes
@@ -856,7 +908,7 @@ impl NukeApp {
             .map(|n| n.id.clone())
             .collect();
 
-        let mut y_cursor = 80.0;
+        let mut y_cursor = 40.0;
         let mut mid_centers = Vec::new();
         for mid in &mid_ids {
             let kids: Vec<String> = self
@@ -907,12 +959,12 @@ impl NukeApp {
         if !min.x.is_finite() {
             return;
         }
-        let pad = 90.0;
+        let pad = 32.0;
         let bw = (max.x - min.x + pad * 2.0).max(200.0);
         let bh = (max.y - min.y + pad * 2.0).max(200.0);
         self.zoom = (canvas_rect.width() / bw)
             .min(canvas_rect.height() / bh)
-            .clamp(0.35, 1.15);
+            .clamp(0.35, 1.0);
         let cx = (min.x + max.x) * 0.5;
         let cy = (min.y + max.y) * 0.5;
         self.pan = Vec2::new(
@@ -1087,7 +1139,7 @@ impl NukeApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
         let wants_kb = ctx.wants_keyboard_input() || self.inline_edit.is_some();
-        let can_paste = !wants_kb && self.tab == Tab::Canvas;
+        let can_paste = !wants_kb;
         let events = ctx.input(|i| i.events.clone());
         let paste_trigger = self.paste_detector.process_events(&events, can_paste);
         if wants_kb {
@@ -1138,6 +1190,8 @@ impl NukeApp {
                 new_tool = Some(Tool::Text);
             } else if i.key_pressed(Key::Num7) {
                 new_tool = Some(Tool::Eraser);
+            } else if i.key_pressed(Key::Num8) {
+                new_tool = Some(Tool::Note);
             } else if i.key_pressed(Key::Num0) {
                 do_fit = true;
             }
@@ -1286,95 +1340,6 @@ impl NukeApp {
             }
         }
         None
-    }
-
-    fn draw_board_tabs(&mut self, ctx: &egui::Context) {
-        if self.tab != Tab::Canvas {
-            return;
-        }
-        egui::TopBottomPanel::top("board_tabs")
-            .exact_height(30.0)
-            .frame(egui::Frame::none().fill(BG_SIDEBAR).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12.0, 0.0)))
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let boards = self.boards.clone();
-                    for name in boards {
-                        let is_active = self.active_board == name;
-                        if let Some((old, draft, just_opened)) = &mut self.renaming_board {
-                            if old == &name {
-                                let resp = ui.add(egui::TextEdit::singleline(draft).desired_width(110.0));
-                                if *just_opened {
-                                    resp.request_focus();
-                                    *just_opened = false;
-                                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                    self.renaming_board = None;
-                                } else if resp.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                                    let old_n = old.clone();
-                                    let new_n = draft.clone();
-                                    self.renaming_board = None;
-                                    if let Ok(final_name) = board::rename_board(&old_n, &new_n) {
-                                        if self.active_board == old_n {
-                                            self.active_board = final_name;
-                                        }
-                                        self.boards = board::list_boards();
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-
-                        let btn = egui::Button::new(
-                            egui::RichText::new(&name)
-                                .size(12.0)
-                                .color(if is_active { TEXT } else { TEXT_2 }),
-                        )
-                        .fill(if is_active { SURFACE_RAISED } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0_f32, if is_active { EDGE } else { Color32::TRANSPARENT }))
-                        .rounding(Rounding::same(8.0));
-                        let resp = ui.add(btn);
-                        if resp.clicked() {
-                            self.switch_board(&name);
-                        }
-                        if resp.double_clicked() && name != "Main" {
-                            self.renaming_board = Some((name.clone(), name.clone(), true));
-                        }
-                        if is_active && name != "Main" {
-                            let armed = self
-                                .confirm_del_board
-                                .as_ref()
-                                .is_some_and(|(bn, until)| bn == &name && Instant::now() < *until);
-                            let lbl = if armed { "delete?" } else { "×" };
-                            let col = if armed { ACCENT } else { TEXT_3 };
-                            if ui
-                                .add(egui::Button::new(egui::RichText::new(lbl).size(12.0).color(col)).frame(false))
-                                .on_hover_text(if armed { "Click again to delete board" } else { "Delete board" })
-                                .clicked()
-                            {
-                                if armed {
-                                    match board::delete_board(&name) {
-                                        Ok(()) => {
-                                            self.confirm_del_board = None;
-                                            self.boards = board::list_boards();
-                                            self.switch_board_inner("Main", false);
-                                        }
-                                        Err(e) => {
-                                            self.confirm_del_board = None;
-                                            self.toast(format!("Delete failed: {e}"));
-                                        }
-                                    }
-                                } else {
-                                    self.confirm_del_board = Some((name.clone(), Instant::now() + Duration::from_secs(4)));
-                                }
-                            }
-                        }
-                    }
-
-                    if ui.add(egui::Button::new(egui::RichText::new("+").size(13.0).color(TEXT_2)).frame(false)).on_hover_text("New board").clicked() {
-                        self.create_new_board();
-                    }
-                });
-            });
     }
 
     fn kill_pid(&mut self, pid: i32, force: bool) {
@@ -1652,258 +1617,42 @@ impl NukeApp {
         }
     }
 
-    fn draw_topbar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("topbar")
-            .exact_height(44.0)
-            .frame(egui::Frame::none().fill(BG_SIDEBAR).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12.0, 0.0)))
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    // Brand mark
-                    let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                    ui.painter().rect_filled(mark_rect, Rounding::same(8.0), ACCENT);
-                    ui.painter().text(
-                        mark_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "N",
-                        FontId::proportional(13.0),
-                        ON_ACCENT,
-                    );
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("NUKE").strong().size(14.0).color(TEXT));
-                    ui.add_space(12.0);
-
-                    // Tabs
-                    for (t, label) in [(Tab::Canvas, "Canvas"), (Tab::Table, "Table")] {
-                        let active = self.tab == t;
-                        let btn = egui::Button::new(
-                            egui::RichText::new(label)
-                                .size(12.0)
-                                .color(if active { TEXT } else { TEXT_2 }),
-                        )
-                        .fill(if active { SURFACE_RAISED } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0_f32, if active { BORDER } else { Color32::TRANSPARENT }))
-                        .rounding(Rounding::same(8.0));
-                        if ui.add(btn).clicked() {
-                            self.tab = t;
-                        }
-                    }
-
-                    let waiting_list = waiting_claudes_sorted(&self.state.claudes);
-                    if !waiting_list.is_empty() {
-                        ui.add_space(6.0);
-                        let n = waiting_list.len();
-                        let need_btn = egui::Button::new(
-                            egui::RichText::new(format!("{n} need you"))
-                                .strong()
-                                .size(12.0)
-                                .color(ON_ACCENT),
-                        )
-                        .fill(WAIT)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(8.0));
-                        if ui
-                            .add(need_btn)
-                            .on_hover_text("Select & focus longest-waiting Claude (click again to cycle)")
-                            .clicked()
-                        {
-                            let ordered_pids: Vec<i32> = waiting_list.iter().map(|w| w.0).collect();
-                            let sel_nid = match &self.selection {
-                                Some(Selection::Node(id)) => Some(id.as_str()),
-                                _ => None,
-                            };
-                            if let Some(pid) = pick_next_waiting_pid(&ordered_pids, sel_nid, self.last_need_you_pid) {
-                                if let Some((_, cwd)) = waiting_list.iter().find(|w| w.0 == pid) {
-                                    let cwd = cwd.clone();
-                                    let nid = format!("claude-{pid}");
-                                    self.last_need_you_pid = Some(pid);
-                                    self.selected_items.clear();
-                                    self.selection = Some(Selection::Node(nid.clone()));
-                                    self.tab = Tab::Canvas;
-                                    self.pending_center_node = Some(nid);
-                                    self.open_in_kitty(pid, &cwd, true);
-                                }
-                            }
-                        }
-                    }
-
-                    if !self.state.shared_folders.is_empty() {
-                        ui.add_space(4.0);
-                        let sf_count = self.state.shared_folders.len();
-                        let sf_lbl = if sf_count == 1 {
-                            "⚠ Shared folder".to_string()
-                        } else {
-                            format!("⚠ {sf_count} shared folders")
-                        };
-                        let tip = self
-                            .state
-                            .shared_folders
-                            .iter()
-                            .map(|sf| format!("{}: {}", sf.toplevel, sf.session_names.join(", ")))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let sf_btn = egui::Button::new(
-                            egui::RichText::new(sf_lbl).strong().size(12.0).color(WAIT),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(WAIT.r(), WAIT.g(), WAIT.b(), 28))
-                        .stroke(Stroke::new(1.0_f32, WAIT))
-                        .rounding(Rounding::same(8.0));
-                        if ui.add(sf_btn).on_hover_text(tip).clicked() {
-                            let colliding_ids: Vec<String> = self
-                                .graph_nodes
-                                .iter()
-                                .filter(|n| n.meta_git.as_ref().is_some_and(|(_, _, col)| *col))
-                                .map(|n| n.id.clone())
-                                .collect();
-                            if !colliding_ids.is_empty() {
-                                let next_id = if let Some(prev) = &self.last_shared_node_id {
-                                    if let Some(pos) = colliding_ids.iter().position(|id| id == prev) {
-                                        colliding_ids[(pos + 1) % colliding_ids.len()].clone()
-                                    } else {
-                                        colliding_ids[0].clone()
-                                    }
-                                } else {
-                                    colliding_ids[0].clone()
-                                };
-                                self.last_shared_node_id = Some(next_id.clone());
-                                self.selected_items.clear();
-                                self.selection = Some(Selection::Node(next_id.clone()));
-                                self.tab = Tab::Canvas;
-                                self.pending_center_node = Some(next_id);
-                            }
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ins_btn = egui::Button::new(
-                            egui::RichText::new("Inspector")
-                                .size(12.0)
-                                .color(if self.show_inspector { TEXT } else { TEXT_2 }),
-                        )
-                        .fill(if self.show_inspector { SURFACE_RAISED } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .rounding(Rounding::same(8.0));
-                        if ui.add(ins_btn).clicked() {
-                            self.show_inspector = !self.show_inspector;
-                        }
-
-                        let notify_btn = egui::Button::new(
-                            egui::RichText::new(if self.notify_enabled { "Notify" } else { "Notify Off" })
-                                .size(12.0)
-                                .color(if self.notify_enabled { OK } else { TEXT_2 }),
-                        )
-                        .fill(if self.notify_enabled { SURFACE_RAISED } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0_f32, if self.notify_enabled { EDGE } else { BORDER }))
-                        .rounding(Rounding::same(8.0));
-                        if ui
-                            .add(notify_btn)
-                            .on_hover_text("Send desktop notification when a Claude session enters waiting")
-                            .clicked()
-                        {
-                            self.notify_enabled = !self.notify_enabled;
-                        }
-
-                        if ui.button("Refresh").clicked() {
-                            self.refresh();
-                        }
-
-                        let claude_btn = egui::Button::new(
-                            egui::RichText::new("+ Claude").size(12.0).color(ON_ACCENT),
-                        )
-                        .fill(ACCENT)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(8.0));
-                        if ui.add(claude_btn).on_hover_text("Launch headless Claude (/rc enabled by default)").clicked() {
-                            self.launcher.open = !self.launcher.open;
-                            self.launcher.status.clear();
-                        }
-
-                        let hist_btn = egui::Button::new(
-                            egui::RichText::new("History")
-                                .size(12.0)
-                                .color(if self.history_open { TEXT } else { TEXT_2 }),
-                        )
-                        .fill(if self.history_open { SURFACE_RAISED } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .rounding(Rounding::same(8.0));
-                        if ui.add(hist_btn).on_hover_text("Resume old Claude conversations in Kitty").clicked() {
-                            self.history_open = !self.history_open;
-                            if self.history_open {
-                                self.history_items = list_saved_claude_sessions(50);
-                            }
-                        }
-
-                        egui::ComboBox::from_id_salt("refresh_sel")
-                            .width(56.0)
-                            .selected_text(if self.refresh_secs == 0 {
-                                "Off".to_string()
-                            } else {
-                                format!("{}s", self.refresh_secs)
-                            })
-                            .show_ui(ui, |ui| {
-                                for s in [2u64, 5, 10, 0] {
-                                    let lbl = if s == 0 { "Off".to_string() } else { format!("{s}s") };
-                                    ui.selectable_value(&mut self.refresh_secs, s, lbl);
-                                }
-                            });
-
-                        ui.separator();
-                        let s = &self.state;
-                        ui.label(egui::RichText::new(format!("{} procs", s.total_procs)).monospace().size(12.0).color(TEXT_2));
-                        ui.label(egui::RichText::new(format!("{:.1}/{:.1}G", s.memory.used_gb, s.memory.total_gb)).monospace().size(12.0).color(TEXT_2));
-                        ui.label(egui::RichText::new(format!("AGY {}", s.agy_count)).monospace().size(12.0).color(LINK));
-                        ui.label(egui::RichText::new(format!("Claude {}", s.claude_count)).monospace().size(12.0).color(ACCENT));
-                    });
-                });
-            });
-    }
-
+    /// Session details popover: today's Inspector for the selected node, or the open session.
     fn draw_inspector(&mut self, ctx: &egui::Context) {
         self.flush_inspector_undo_if_stale();
-        if !self.show_inspector || self.tab != Tab::Canvas {
+        if self.show_item_props && self.board_visible() {
+            if let Some(Selection::Item(iid)) = self.selection.clone() {
+                let mut open = true;
+                egui::Window::new("Item properties")
+                    .id(egui::Id::new("item_props"))
+                    .open(&mut open)
+                    .resizable(false)
+                    .default_width(240.0)
+                    .default_pos(self.last_canvas_rect.left_top() + Vec2::new(12.0, 12.0))
+                    .show(ctx, |ui| self.draw_item_inspector(ui, &iid));
+                self.show_item_props = open;
+            }
+        }
+        if !self.show_inspector {
             return;
         }
-        egui::SidePanel::right("inspector")
-            .resizable(true)
-            .default_width(300.0)
-            .width_range(240.0..=520.0)
-            .frame(egui::Frame::none().fill(BG_SIDEBAR).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::same(12.0)))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let Some(sel) = self.selection.clone() else {
-                        ui.label(egui::RichText::new("Inspector").strong().size(13.0).color(TEXT));
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Click any node or drawing to inspect or edit it.").size(12.0).color(TEXT_3));
-                        ui.add_space(14.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Shortcuts").size(12.0).color(TEXT_3));
-                        for (k, v) in [
-                            ("1", "Select / Move"),
-                            ("2", "Pan (Hand)"),
-                            ("3", "Rectangle"),
-                            ("4", "Arrow"),
-                            ("5", "Freehand Pen"),
-                            ("6", "Text"),
-                            ("7", "Eraser"),
-                            ("0", "Fit view"),
-                            ("Ctrl+V", "Paste text / image"),
-                            ("Ctrl+Z", "Undo"),
-                            ("Del", "Delete selected"),
-                        ] {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(k).monospace().size(12.0).color(ACCENT));
-                                ui.label(egui::RichText::new(v).size(12.0).color(TEXT_2));
-                            });
-                        }
-                        return;
-                    };
-
-                    match sel {
-                        Selection::Node(nid) => self.draw_node_inspector(ui, &nid),
-                        Selection::Item(iid) => self.draw_item_inspector(ui, &iid),
-                    }
-                });
+        let node = self
+            .selected_node_id()
+            .or_else(|| self.session_pid.map(|p| format!("claude-{p}")));
+        let mut open = true;
+        egui::Window::new("Details")
+            .open(&mut open)
+            .default_width(340.0)
+            .default_height(520.0)
+            .vscroll(true)
+            .default_pos(ctx.available_rect().left_top() + Vec2::new(16.0, 8.0))
+            .show(ctx, |ui| match &node {
+                Some(n) => self.draw_node_inspector(ui, n),
+                None => {
+                    ui.label(egui::RichText::new("No session selected.").color(TEXT_2));
+                }
             });
+        self.show_inspector = open;
     }
 
     fn draw_node_inspector(&mut self, ui: &mut Ui, nid: &str) {
@@ -2015,6 +1764,7 @@ impl NukeApp {
                     kv_row(ui, "PPID", &c.ppid.to_string());
                     kv_row(ui, "Total", &format!("{:.1}% / {:.1} MB", c.total_cpu_pct, c.total_mem_mb));
                     kv_row(ui, "Own", &format!("{:.1}% / {:.1} MB", c.cpu_pct, c.mem_mb));
+                    sparkline(ui, &c.cpu_hist);
                     kv_row(ui, "Uptime", &c.uptime);
                     kv_row(ui, "Terminal", &c.terminal);
                     kv_row(ui, "CWD", &c.cwd);
@@ -2407,11 +2157,12 @@ impl NukeApp {
         }
     }
 
-    fn draw_canvas(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_BOARD))
-            .show(ctx, |ui| {
+    fn draw_canvas(&mut self, ui: &mut Ui) {
+        let ctx = &ui.ctx().clone();
+        {
+            {
                 let rect = ui.max_rect();
+                self.last_canvas_rect = rect;
                 if !self.initialized_fit && self.has_completed_initial_scan {
                     self.initialized_fit = true;
                     self.fit_view(rect);
@@ -2452,7 +2203,7 @@ impl NukeApp {
                 let painter = ui.painter_at(rect);
 
                 // 1. Dot grid
-                let step = (22.0 * self.zoom).max(10.0);
+                let step = (theme::DOT_SPACING * self.zoom).max(10.0);
                 let ox = ((self.pan.x % step) + step) % step;
                 let oy = ((self.pan.y % step) + step) % step;
                 let mut y = rect.top() + oy;
@@ -2473,9 +2224,8 @@ impl NukeApp {
                 }
 
                 // 3. Process edges & nodes
-                let focused = ctx.input(|i| i.focused);
                 self.paint_edges(&painter, rect);
-                self.paint_nodes(&painter, rect, focused);
+                self.paint_nodes(&painter, rect);
 
                 // 4. Foreground drawings (images, notes, arrows, pen, text)
                 for item in &self.items.clone() {
@@ -2517,28 +2267,34 @@ impl NukeApp {
                 // 6. Inline text / note editor overlay
                 self.draw_inline_editor(ui, rect);
 
-                // 7. Floating Excalidraw toolbar (top-center)
-                self.draw_floating_toolbar(ui, rect);
-
                 // 8. Floating zoom/fit controls (bottom-left)
                 self.draw_zoom_controls(ui, rect);
 
-                // 9. Minimal toast (bottom-right)
-                if let Some((msg, until)) = &self.clipboard_note_toast {
-                    if Instant::now() < *until {
-                        let p = Pos2::new(rect.right() - 14.0, rect.bottom() - 14.0);
-                        let g = painter.layout_no_wrap(msg.clone(), FontId::monospace(11.0), TEXT_2);
-                        let tr = Rect::from_min_size(
-                            Pos2::new(p.x - g.size().x - 16.0, p.y - g.size().y - 10.0),
-                            g.size() + Vec2::new(16.0, 10.0),
-                        );
-                        painter.rect_filled(tr, Rounding::same(8.0), BG_SIDEBAR);
-                        painter.rect_stroke(tr, Rounding::same(8.0), Stroke::new(1.0_f32, BORDER));
-                        painter.galley(tr.min + Vec2::new(8.0, 5.0), g, TEXT_2);
-                    } else {
-                        self.clipboard_note_toast = None;
-                    }
-                }
+            }
+        }
+    }
+
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        let Some((msg, until)) = &self.clipboard_note_toast else {
+            return;
+        };
+        if Instant::now() >= *until {
+            self.clipboard_note_toast = None;
+            return;
+        }
+        egui::Area::new(egui::Id::new("toast"))
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -14.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(SURFACE_RAISED)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(msg).size(12.0).color(TEXT_2)).extend());
+                    });
             });
     }
 
@@ -2555,7 +2311,7 @@ impl NukeApp {
             let cur = match self.tool {
                 Tool::Select => CursorIcon::Default,
                 Tool::Hand => CursorIcon::Grab,
-                Tool::Rect | Tool::Arrow | Tool::Pen => CursorIcon::Crosshair,
+                Tool::Rect | Tool::Arrow | Tool::Pen | Tool::Note => CursorIcon::Crosshair,
                 Tool::Text => CursorIcon::Text,
                 Tool::Eraser => CursorIcon::NotAllowed,
             };
@@ -2607,6 +2363,10 @@ impl NukeApp {
                             _ => {}
                         }
                     }
+                } else if let Some(nid) = self.hit_test_node(wp) {
+                    if let Some((pid, cwd, is_c)) = self.node_process(&nid) {
+                        self.open_in_kitty(pid, &cwd, is_c);
+                    }
                 }
             }
             return;
@@ -2656,6 +2416,28 @@ impl NukeApp {
                         just_opened: true,
                         is_new_text: true,
                         multiline: false,
+                    });
+                }
+                Tool::Note => {
+                    self.push_undo();
+                    let id = board::new_id("note");
+                    self.items.push(BoardItem::Note {
+                        id: id.clone(),
+                        x: wp.x,
+                        y: wp.y,
+                        w: 220.0,
+                        text: String::new(),
+                        color: self.color_hex.clone(),
+                        font_size: 13.5,
+                        pinned_node: None,
+                    });
+                    self.selection = Some(Selection::Item(id.clone()));
+                    self.inline_edit = Some(InlineEdit {
+                        item_id: id,
+                        buffer: String::new(),
+                        just_opened: true,
+                        is_new_text: true,
+                        multiline: true,
                     });
                 }
                 Tool::Rect => {
@@ -2740,13 +2522,10 @@ impl NukeApp {
                     }
                     // 3. Check process nodes (open-in-kitty button first, then drag)
                     if let Some(nid) = self.hit_test_node(wp) {
-                        if let Some((pid, cwd, is_c)) = self.hit_test_node_open_btn(wp, &nid) {
-                            self.open_in_kitty(pid, &cwd, is_c);
-                            return;
-                        }
                         let orig = self.node_positions[&nid];
-                        self.selected_items.clear();
-                        self.selection = Some(Selection::Node(nid.clone()));
+                        self.select_node(&nid);
+                        // Already under the pointer: don't recentre it mid-drag.
+                        self.pending_center_node = None;
                         self.drag = Some(DragMode::Node {
                             id: nid,
                             start_world: wp,
@@ -3027,9 +2806,9 @@ impl NukeApp {
         None
     }
 
-    fn hit_test_node_open_btn(&self, world_p: Pos2, nid: &str) -> Option<(i32, String, bool)> {
+    fn node_process(&self, nid: &str) -> Option<(i32, String, bool)> {
         let node = self.graph_nodes.iter().find(|n| n.id == nid)?;
-        let target = match &node.kind {
+        match &node.kind {
             NodeKind::Claude(ci) => self.state.claudes.get(*ci).map(|c| (c.pid, c.cwd.clone(), true)),
             NodeKind::AgySub(ci, ai) => self
                 .state
@@ -3039,13 +2818,6 @@ impl NukeApp {
                 .map(|a| (a.pid, a.cwd.clone(), false)),
             NodeKind::AgyOrphan(oi) => self.state.orphan_agys.get(*oi).map(|a| (a.pid, a.cwd.clone(), false)),
             _ => None,
-        }?;
-        let p = self.node_positions.get(nid)?;
-        let br = Rect::from_min_size(Pos2::new(p.x + node.size.x - 22.0, p.y + 7.0), Vec2::splat(14.0));
-        if br.expand(5.0).contains(world_p) {
-            Some(target)
-        } else {
-            None
         }
     }
 
@@ -3084,7 +2856,7 @@ impl NukeApp {
 
             let active = sel_node.is_some_and(|s| s == e.from || s == e.to);
             let color = if active { ACCENT } else { e.color };
-            let width = if active { 2.3_f32 } else { 1.75_f32 };
+            let width = if active { 1.8_f32 } else { 1.5_f32 };
 
             let bez = egui::epaint::CubicBezierShape::from_points_stroke(
                 [p0, p1, p2, p3],
@@ -3121,8 +2893,8 @@ impl NukeApp {
                 painter.add(Shape::CubicBezier(bez));
             }
 
-            if !e.label.is_empty() && self.zoom > 0.45 {
-                let g = painter.layout_no_wrap(e.label.to_string(), FontId::monospace((9.5 * self.zoom).max(8.0)), TEXT_2);
+            if !e.label.is_empty() && self.zoom > 1.3 {
+                let g = painter.layout_no_wrap(e.label.to_string(), FontId::proportional(12.0), TEXT_2);
                 let lr = Rect::from_center_size(mid, g.size() + Vec2::new(10.0, 5.0));
                 painter.rect_filled(lr, Rounding::same(8.0), BG_BOARD);
                 painter.rect_stroke(lr, Rounding::same(8.0), Stroke::new(1.0_f32, BORDER));
@@ -3145,7 +2917,7 @@ impl NukeApp {
             .iter()
             .find(|n| n.id == nid)
             .map(|n| n.size)
-            .unwrap_or(Vec2::new(276.0, 100.0));
+            .unwrap_or(Vec2::new(160.0, 36.0));
         let wc = pos + size * 0.5;
         self.zoom = self.zoom.max(0.75);
         self.pan = Vec2::new(
@@ -3154,264 +2926,64 @@ impl NukeApp {
         );
     }
 
-    fn paint_nodes(&self, painter: &Painter, canvas_rect: Rect, focused: bool) {
-        let sel_node = match &self.selection {
-            Some(Selection::Node(id)) => Some(id.as_str()),
-            _ => None,
-        };
-        let pulse_phase = if focused {
-            (self.anim_start.elapsed().as_secs_f32() * 3.5).sin() * 0.5 + 0.5
-        } else {
-            0.5
-        };
-
+    /// Process nodes are small tags: status dot plus name.
+    fn paint_nodes(&self, painter: &Painter, canvas_rect: Rect) {
+        let sel_node = self.selected_node_id();
         for n in &self.graph_nodes {
             let Some(wp) = self.node_positions.get(&n.id) else {
                 continue;
             };
-            let min = self.world_to_screen(canvas_rect, *wp);
-            let sz = n.size * self.zoom;
-            let nr = Rect::from_min_size(min, sz);
+            let z = self.zoom;
+            let nr = Rect::from_min_size(self.world_to_screen(canvas_rect, *wp), n.size * z);
             if !nr.intersects(canvas_rect) {
                 continue;
             }
-            let selected = sel_node == Some(n.id.as_str());
-            let has_collision = n.meta_git.as_ref().is_some_and(|(_, _, col)| *col);
-            let rounding = Rounding::same(8.0 * self.zoom);
-
-            painter.rect_filled(nr, rounding, SURFACE_RAISED);
-            if has_collision {
-                painter.rect_stroke(nr, rounding, Stroke::new(2.0_f32, WAIT));
-                if selected {
-                    painter.rect_stroke(
-                        nr.expand(3.0_f32),
-                        Rounding::same(10.0 * self.zoom),
-                        Stroke::new(1.8_f32, ACCENT),
-                    );
-                }
+            let selected = sel_node.as_deref() == Some(n.id.as_str());
+            let collision = n.meta_git.as_ref().is_some_and(|(_, _, col)| *col);
+            let round = Rounding::same(nr.height() * 0.5);
+            painter.rect_filled(nr, round, SURFACE_RAISED);
+            let border = if selected {
+                Stroke::new(1.5_f32, ACCENT)
+            } else if collision {
+                Stroke::new(1.5_f32, WAIT)
             } else {
-                let border_col = if selected { ACCENT } else { BORDER };
-                let border_w = if selected { 2.0_f32 } else { 1.3_f32 };
-                painter.rect_stroke(nr, rounding, Stroke::new(border_w, border_col));
-            }
-
-            // Icon tile
-            let ico_sz = 30.0 * self.zoom;
-            let ico_r = Rect::from_min_size(
-                Pos2::new(nr.left() + 10.0 * self.zoom, nr.top() + 10.0 * self.zoom),
-                Vec2::splat(ico_sz),
-            );
-            let tint = Color32::from_rgba_unmultiplied(n.accent.r(), n.accent.g(), n.accent.b(), 38);
-            painter.rect_filled(ico_r, Rounding::same(5.0 * self.zoom), tint);
-            painter.text(
-                ico_r.center(),
-                Align2::CENTER_CENTER,
-                n.badge,
-                FontId::monospace((10.5 * self.zoom).max(7.0)),
-                n.accent,
-            );
-
-            // Title & subtitle (leave clean space on right for open icon, collision marker & status dot)
-            let tx = ico_r.right() + 9.0 * self.zoom;
-            let is_agent = matches!(n.kind, NodeKind::Claude(_) | NodeKind::AgySub(_, _) | NodeKind::AgyOrphan(_));
-            let right_pad = if is_agent {
-                if has_collision { 52.0 * self.zoom } else { 36.0 * self.zoom }
-            } else {
-                14.0 * self.zoom
+                Stroke::new(1.0_f32, BORDER)
             };
-            let max_w = nr.right() - tx - right_pad;
-            if max_w > 24.0 {
-                let title_t = ellipsize(&n.title, (max_w / (6.8 * self.zoom)).max(6.0) as usize);
+            painter.rect_stroke(nr, round, border);
+
+            let dot = Pos2::new(nr.left() + 16.0 * z, nr.center().y);
+            let is_sub = matches!(n.kind, NodeKind::AgySub(..));
+            match &n.meta_status {
+                Some((AgentStatus::Waiting, _)) => {
+                    painter.circle_filled(dot, 4.0 * z, WAIT);
+                }
+                Some((AgentStatus::Working, _)) => {
+                    painter.circle_filled(dot, 4.0 * z, if is_sub { LINK } else { OK });
+                }
+                Some(_) => {
+                    painter.circle_stroke(dot, 3.25 * z, Stroke::new(1.5_f32 * z, TEXT_3));
+                }
+                None => {
+                    painter.circle_filled(dot, 2.5 * z, TEXT_3);
+                }
+            }
+            // Below 12 px the label is hidden rather than shrunk.
+            let size = (13.0 * z.min(1.2)).max(12.0);
+            if z < 0.85 {
+                continue;
+            }
+            let title = ellipsize(&n.title, TAG_CHARS);
+            let font = if matches!(n.kind, NodeKind::Claude(_)) { theme::medium(size) } else { FontId::proportional(size) };
+            let col = if matches!(n.kind, NodeKind::Claude(_)) { TEXT } else { theme::ICON };
+            let drawn = painter.text(Pos2::new(nr.left() + 28.0 * z, nr.center().y), Align2::LEFT_CENTER, title, font, col);
+            if let Some(word) = n.meta_status.as_ref().and_then(|(st, lbl)| tag_word(*st, lbl)) {
                 painter.text(
-                    Pos2::new(tx, nr.top() + 10.0 * self.zoom),
-                    Align2::LEFT_TOP,
-                    title_t,
-                    FontId::proportional((12.5 * self.zoom).max(8.0)),
-                    TEXT,
+                    Pos2::new(drawn.right() + 4.0 * z, nr.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("· {word}"),
+                    FontId::proportional(12.0_f32.max(12.0 * z.min(1.2))),
+                    TEXT_3,
                 );
-                let sub_t = ellipsize(&n.sub, (max_w / (6.2 * self.zoom)).max(6.0) as usize);
-                painter.text(
-                    Pos2::new(tx, nr.top() + 27.0 * self.zoom),
-                    Align2::LEFT_TOP,
-                    sub_t,
-                    FontId::monospace((10.5 * self.zoom).max(7.0)),
-                    TEXT_2,
-                );
-            }
-
-            // Status dot on agent nodes only (Host and MCP nodes keep no misleading state)
-            if let Some((status, _)) = &n.meta_status {
-                let dot_pos = Pos2::new(nr.right() - 12.0 * self.zoom, nr.top() + 34.0 * self.zoom);
-                match status {
-                    AgentStatus::Working => {
-                        painter.circle_filled(dot_pos, 3.2 * self.zoom, OK);
-                    }
-                    AgentStatus::Waiting => {
-                        let halo_r = if focused {
-                            (5.8 + 3.4 * pulse_phase) * self.zoom
-                        } else {
-                            6.8 * self.zoom
-                        };
-                        let halo_a = if focused {
-                            (45.0 + 75.0 * (1.0 - pulse_phase)) as u8
-                        } else {
-                            65
-                        };
-                        painter.circle_filled(
-                            dot_pos,
-                            halo_r,
-                            Color32::from_rgba_unmultiplied(WAIT.r(), WAIT.g(), WAIT.b(), halo_a),
-                        );
-                        painter.circle_filled(dot_pos, 4.0 * self.zoom, WAIT);
-                    }
-                    AgentStatus::Idle | AgentStatus::Unknown => {
-                        painter.circle_filled(dot_pos, 3.2 * self.zoom, TEXT_3);
-                    }
-                }
-            }
-
-            // Red warning marker for shared-folder collisions
-            if has_collision {
-                let wr = Rect::from_min_size(
-                    Pos2::new(nr.right() - 39.0 * self.zoom, nr.top() + 7.5 * self.zoom),
-                    Vec2::splat(13.0 * self.zoom),
-                );
-                paint_warn_icon(painter, wr, WAIT);
-            }
-
-            // Open-in-Kitty icon button (top-right corner on Claude & LINK nodes)
-            if is_agent {
-                let br = Rect::from_min_size(
-                    Pos2::new(nr.right() - 22.0 * self.zoom, nr.top() + 7.0 * self.zoom),
-                    Vec2::splat(14.0 * self.zoom),
-                );
-                paint_open_icon(painter, br, TEXT_2);
-            }
-
-            // Metadata row (status, git branch & dirty count, context tokens)
-            if self.zoom >= 0.52 && (n.meta_status.is_some() || n.meta_git.is_some() || n.meta_ctx.is_some()) {
-                let meta_font = FontId::monospace((9.5 * self.zoom).max(7.0));
-                let meta_y = nr.top() + 50.0 * self.zoom;
-                let mut cur_x = nr.left() + 10.0 * self.zoom;
-                let max_x = nr.right() - 10.0 * self.zoom;
-                let mut avail_right = max_x;
-
-                if let Some(ctx_str) = &n.meta_ctx {
-                    let g_ctx = painter.layout_no_wrap(ctx_str.clone(), meta_font.clone(), TEXT_2);
-                    let ctx_w = g_ctx.size().x;
-                    if max_x - ctx_w > cur_x + 20.0 * self.zoom {
-                        painter.galley(Pos2::new(max_x - ctx_w, meta_y), g_ctx, TEXT_2);
-                        avail_right = max_x - ctx_w - 8.0 * self.zoom;
-                    }
-                }
-
-                if let Some((st, st_lbl)) = &n.meta_status {
-                    let col = status_color(*st);
-                    let g_st = painter.layout_no_wrap(st_lbl.clone(), meta_font.clone(), col);
-                    if cur_x + g_st.size().x <= avail_right {
-                        let w = g_st.size().x;
-                        painter.galley(Pos2::new(cur_x, meta_y), g_st, col);
-                        cur_x += w;
-                    }
-                }
-
-                if let Some((branch, dirty, collision)) = &n.meta_git {
-                    let g_sep = painter.layout_no_wrap(" · ".to_string(), meta_font.clone(), TEXT_3);
-                    let sep_w = g_sep.size().x;
-                    let dirty_str = if *dirty > 0 {
-                        format!(" ●{dirty}")
-                    } else {
-                        String::new()
-                    };
-                    let dirty_col = if *collision { WAIT } else { WAIT };
-                    let branch_col = if *collision {
-                        WAIT
-                    } else {
-                        theme::ICON
-                    };
-                    let g_dirty = if dirty_str.is_empty() {
-                        None
-                    } else {
-                        Some(painter.layout_no_wrap(dirty_str, meta_font.clone(), dirty_col))
-                    };
-                    let dirty_w = g_dirty.as_ref().map_or(0.0, |g| g.size().x);
-                    let rem_for_branch = avail_right - cur_x - sep_w - dirty_w;
-                    if rem_for_branch >= 18.0 * self.zoom {
-                        painter.galley(Pos2::new(cur_x, meta_y), g_sep, TEXT_3);
-                        cur_x += sep_w;
-                        let max_ch = (rem_for_branch / (5.8 * self.zoom)).max(3.0) as usize;
-                        let br_txt = ellipsize(branch, max_ch);
-                        let g_br = painter.layout_no_wrap(br_txt, meta_font, branch_col);
-                        let br_w = g_br.size().x;
-                        if cur_x + br_w <= avail_right - dirty_w {
-                            painter.galley(Pos2::new(cur_x, meta_y), g_br, branch_col);
-                            cur_x += br_w;
-                            if let Some(gd) = g_dirty {
-                                painter.galley(Pos2::new(cur_x, meta_y), gd, dirty_col);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Footer task line + clean non-overlapping CPU sparkline on the right
-            if (!n.foot.is_empty() || n.cpu_hist.len() >= 2) && n.size.y >= 72.0 {
-                let fy = nr.bottom() - 24.0 * self.zoom;
-                painter.line_segment(
-                    [Pos2::new(nr.left(), fy), Pos2::new(nr.right(), fy)],
-                    Stroke::new(1.0_f32, BORDER),
-                );
-                let has_spark = n.cpu_hist.len() >= 2 && self.zoom > 0.5;
-                let spark_w = if has_spark { 50.0 * self.zoom } else { 0.0 };
-                if !n.foot.is_empty() {
-                    let avail = nr.width() - 22.0 * self.zoom - spark_w - if has_spark { 8.0 * self.zoom } else { 0.0 };
-                    let max_ch = (avail / (6.0 * self.zoom)).max(6.0) as usize;
-                    let foot_t = ellipsize(&n.foot, max_ch);
-                    let foot_col = if n.foot_is_running {
-                        theme::OK_TEXT
-                    } else {
-                        TEXT_2
-                    };
-                    painter.text(
-                        Pos2::new(nr.left() + 10.0 * self.zoom, fy + 5.5 * self.zoom),
-                        Align2::LEFT_TOP,
-                        foot_t,
-                        FontId::monospace((10.0 * self.zoom).max(7.0)),
-                        foot_col,
-                    );
-                }
-                if has_spark {
-                    let sh = 12.0 * self.zoom;
-                    let sr = Rect::from_min_size(
-                        Pos2::new(nr.right() - spark_w - 10.0 * self.zoom, fy + 5.5 * self.zoom),
-                        Vec2::new(spark_w, sh),
-                    );
-                    let max_v = n.cpu_hist.iter().copied().fold(5.0_f32, f32::max);
-                    let pts: Vec<Pos2> = n
-                        .cpu_hist
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            let fx = i as f32 / (n.cpu_hist.len() - 1) as f32;
-                            let fy_p = (v / max_v).clamp(0.0, 1.0);
-                            Pos2::new(sr.left() + fx * sr.width(), sr.bottom() - fy_p * sr.height())
-                        })
-                        .collect();
-                    painter.add(Shape::line(pts, Stroke::new(1.2_f32, n.accent)));
-                }
-            }
-
-            // Ports
-            let pr = (4.5 * self.zoom).max(3.0);
-            if n.has_in {
-                let pc = Pos2::new(nr.left(), nr.center().y);
-                painter.circle_filled(pc, pr, BG_SIDEBAR);
-                painter.circle_stroke(pc, pr, Stroke::new(1.5_f32, if n.accent == LINK { LINK } else { EDGE }));
-            }
-            if n.has_out {
-                let pc = Pos2::new(nr.right(), nr.center().y);
-                painter.circle_filled(pc, pr, BG_SIDEBAR);
-                painter.circle_stroke(pc, pr, Stroke::new(1.5_f32, if n.accent == ACCENT { ACCENT } else { EDGE }));
             }
         }
     }
@@ -3634,108 +3206,6 @@ impl NukeApp {
         self.inline_edit = Some(edit);
     }
 
-    fn draw_floating_toolbar(&mut self, ui: &mut Ui, rect: Rect) {
-        egui::Area::new(egui::Id::new("draw_toolbar"))
-            .fixed_pos(Pos2::new(
-                (rect.center().x - 245.0).max(rect.left() + 8.0),
-                rect.top() + 12.0,
-            ))
-            .constrain_to(rect.shrink(6.0))
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::none()
-                    .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .rounding(Rounding::same(7.0))
-                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            for (tool, lbl, tip) in [
-                                (Tool::Select, "1", "Select / Move (1)"),
-                                (Tool::Hand, "2", "Pan (2)"),
-                                (Tool::Rect, "3", "Rectangle (3)"),
-                                (Tool::Arrow, "4", "Arrow (4)"),
-                                (Tool::Pen, "5", "Pen (5)"),
-                                (Tool::Text, "6", "Text (6)"),
-                                (Tool::Eraser, "7", "Eraser (7)"),
-                            ] {
-                                let active = self.tool == tool;
-                                let txt = match tool {
-                                    Tool::Select => format!("↖ {lbl}"),
-                                    Tool::Hand => format!("✋ {lbl}"),
-                                    Tool::Rect => format!("▭ {lbl}"),
-                                    Tool::Arrow => format!("↗ {lbl}"),
-                                    Tool::Pen => format!("✎ {lbl}"),
-                                    Tool::Text => format!("T {lbl}"),
-                                    Tool::Eraser => format!("⌫ {lbl}"),
-                                };
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(txt)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(if active { ON_ACCENT } else { TEXT_2 }),
-                                )
-                                .fill(if active { ACCENT } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(8.0));
-                                if ui.add(btn).on_hover_text(tip).clicked() {
-                                    self.tool = tool;
-                                }
-                            }
-                            ui.separator();
-                            for hex in theme::SWATCHES {
-                                let c = parse_hex(hex);
-                                let active = self.color_hex.eq_ignore_ascii_case(hex);
-                                let (sr, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                                ui.painter().circle_filled(sr.center(), 6.5, c);
-                                if active {
-                                    ui.painter().circle_stroke(sr.center(), 8.0, Stroke::new(1.5_f32, TEXT));
-                                }
-                                if resp.clicked() {
-                                    self.color_hex = hex.to_string();
-                                    if let Some(Selection::Item(sid)) = self.selection.clone() {
-                                        if let Some(idx) = self.items.iter().position(|it| it.id() == sid) {
-                                            self.push_undo();
-                                            self.items[idx].set_color(hex);
-                                            self.save_board();
-                                        }
-                                    }
-                                }
-                            }
-                            ui.separator();
-                            let snap_btn = egui::Button::new(
-                                egui::RichText::new("Snap")
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(if self.snap_to_grid { ON_ACCENT } else { TEXT_2 }),
-                            )
-                            .fill(if self.snap_to_grid { ACCENT } else { Color32::TRANSPARENT })
-                            .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(8.0));
-                            if ui.add(snap_btn).on_hover_text("Snap to 20px grid").clicked() {
-                                self.snap_to_grid = !self.snap_to_grid;
-                            }
-                            ui.separator();
-                            if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶").frame(false)).on_hover_text("Undo (Ctrl+Z)").clicked() {
-                                self.undo();
-                            }
-                            if ui.add(egui::Button::new(egui::RichText::new("Paste").monospace().size(12.0).color(TEXT_2)).frame(false)).on_hover_text("Paste clipboard image or text").clicked() {
-                                self.item_clipboard.clear();
-                                self.clipboard_marker = None;
-                                self.paste_from_clipboard(rect, None);
-                            }
-                            if ui.add_enabled(!self.items.is_empty(), egui::Button::new("🗑").frame(false)).on_hover_text("Clear board").clicked() {
-                                self.push_undo();
-                                self.items.clear();
-                                self.selection = None;
-                                self.save_board();
-                            }
-                        });
-                    });
-            });
-    }
-
     fn draw_zoom_controls(&mut self, ui: &mut Ui, rect: Rect) {
         egui::Area::new(egui::Id::new("zoom_controls"))
             .fixed_pos(Pos2::new(rect.left() + 14.0, rect.bottom() - 42.0))
@@ -3755,16 +3225,17 @@ impl NukeApp {
                             if ui.add(egui::Button::new("+").frame(false)).clicked() {
                                 self.zoom = (self.zoom * 1.15).min(2.5);
                             }
-                            if ui.add(egui::Button::new("Fit").frame(false)).clicked() {
-                                self.fit_view(rect);
-                            }
-                            if ui.add(egui::Button::new("Auto").frame(false)).clicked() {
-                                self.auto_layout(true);
-                                self.fit_view(rect);
-                            }
                         });
                     });
             });
+    }
+
+    fn draw_center(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(BG_CHAT)).show(ctx, |ui| {
+            ui.centered_and_justified(|ui| {
+                ui.label(egui::RichText::new("The conversation appears here.").color(TEXT_3));
+            });
+        });
     }
 
     fn draw_table(&mut self, ctx: &egui::Context) {
@@ -3900,30 +3371,70 @@ impl eframe::App for NukeApp {
         if self.refresh_secs > 0 && self.last_refresh.elapsed() >= Duration::from_secs(self.refresh_secs) {
             self.refresh();
         }
-        let has_pulse = self.graph_edges.iter().any(|e| e.animated)
-            || self
-                .graph_nodes
-                .iter()
-                .any(|n| matches!(n.meta_status, Some((AgentStatus::Waiting, _))));
+        let has_pulse = self.board_visible() && self.graph_edges.iter().any(|e| e.animated);
         if let Some(delay) = next_repaint_delay(focused, has_pulse, self.refresh_secs, self.last_refresh.elapsed()) {
             ctx.request_repaint_after(delay);
         }
 
-        if self.tab != Tab::Canvas {
+        self.handle_app_shortcuts(ctx);
+        if ctx.input(|i| !i.raw.dropped_files.is_empty()) && !self.board_visible() {
+            self.board_open = true;
+            self.tab = Tab::Canvas;
+        }
+        if !self.board_visible() {
             let events = ctx.input(|i| i.events.clone());
             self.paste_detector.process_events(&events, false);
         }
 
-        self.draw_topbar(ctx);
-        self.draw_board_tabs(ctx);
-        self.draw_inspector(ctx);
+        // Order matters: sidebar first so the toolbar stops at its edge.
+        self.draw_sidebar(ctx);
+        self.draw_toolbar(ctx);
         match self.tab {
-            Tab::Canvas => self.draw_canvas(ctx),
             Tab::Table => self.draw_table(ctx),
+            Tab::Canvas => {
+                if self.board_visible() {
+                    self.draw_board(ctx);
+                }
+                if !self.board_full {
+                    self.draw_center(ctx);
+                }
+            }
         }
+        self.draw_inspector(ctx);
+        self.draw_toast(ctx);
         self.draw_claude_launcher(ctx);
         self.draw_claude_history(ctx);
     }
+}
+
+const TAG_CHARS: usize = 28;
+
+/// `Claude · fix login` → `fix login`.
+fn short_name(display: &str) -> String {
+    display.strip_prefix("Claude · ").unwrap_or(display).to_string()
+}
+
+/// The word a tag shows after its name; working tags show the dot only.
+fn tag_word(status: AgentStatus, label: &str) -> Option<String> {
+    match status {
+        AgentStatus::Waiting => Some("Needs you".to_string()),
+        AgentStatus::Idle => Some(label.trim_start_matches("idle").trim().to_string()).filter(|s| !s.is_empty()).or(Some("Idle".to_string())),
+        _ => None,
+    }
+}
+
+fn tag_text(name: &str, status: AgentStatus, secs: Option<f64>) -> String {
+    let mut t = ellipsize(name, TAG_CHARS);
+    if let Some(w) = tag_word(status, &fmt_status_label(status, secs)) {
+        t.push_str(" · ");
+        t.push_str(&w);
+    }
+    t
+}
+
+// ponytail: width estimated from the char count so hit-testing needs no font context.
+fn tag_size(text: &str, height: f32) -> Vec2 {
+    Vec2::new(40.0 + text.chars().count().min(48) as f32 * 7.0, height)
 }
 
 fn item_handles(item: &BoardItem, wr: Rect) -> Vec<(HandleKind, Pos2)> {
@@ -4001,6 +3512,7 @@ fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
     kv_row(ui, "Role", &a.role);
     kv_row(ui, "Total", &format!("{:.1}% / {:.1} MB", a.total_cpu_pct, a.total_mem_mb));
     kv_row(ui, "Own", &format!("{:.1}% / {:.1} MB", a.cpu_pct, a.mem_mb));
+    sparkline(ui, &a.cpu_hist);
     kv_row(ui, "Uptime", &a.uptime);
     kv_row(ui, "CWD", &a.cwd);
     if let Some(g) = &a.git {
@@ -4067,23 +3579,23 @@ fn draw_agy_details(ui: &mut Ui, a: &crate::proc_scan::AgyInfo) {
     }
 }
 
-fn claude_node_footer(c: &ClaudeInfo) -> (String, bool) {
-    if c.session.status == AgentStatus::Waiting {
-        let wf = c.session.waiting_for.trim();
-        let text = if wf.is_empty() {
-            "WAITING".to_string()
-        } else {
-            format!("WAITING: {wf}")
-        };
-        return (text, false);
+/// The last 20 samples of subtree CPU.
+fn sparkline(ui: &mut Ui, hist: &[f32]) {
+    if hist.len() < 2 {
+        return;
     }
-    if let Some(cmd) = &c.running_cmd {
-        (format!("▶ {cmd}"), true)
-    } else if !c.session.last_prompt.is_empty() {
-        (c.session.last_prompt.clone(), false)
-    } else {
-        (c.session.latest_action.clone(), false)
-    }
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+    let max = hist.iter().copied().fold(5.0_f32, f32::max);
+    let pts = hist
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let x = i as f32 / (hist.len() - 1) as f32;
+            Pos2::new(r.left() + x * r.width(), r.bottom() - (v / max).clamp(0.0, 1.0) * r.height())
+        })
+        .collect();
+    ui.painter().add(Shape::line(pts, Stroke::new(1.5_f32, TEXT_2)));
+    resp.on_hover_text(format!("CPU, last {} samples, peak {max:.0}%", hist.len()));
 }
 
 fn kv_row(ui: &mut Ui, k: &str, v: &str) {
@@ -4111,20 +3623,6 @@ fn section_box_accent(ui: &mut Ui, title: &str, body: &str, border_color: Color3
         .show(ui, |ui| {
             ui.label(egui::RichText::new(if body.is_empty() { "—" } else { body }).monospace().size(12.0).color(TEXT));
         });
-}
-
-fn paint_warn_icon(painter: &Painter, r: Rect, color: Color32) {
-    let top = Pos2::new(r.center().x, r.top() + r.height() * 0.08);
-    let bl = Pos2::new(r.left() + r.width() * 0.06, r.bottom() - r.height() * 0.08);
-    let br = Pos2::new(r.right() - r.width() * 0.06, r.bottom() - r.height() * 0.08);
-    painter.add(Shape::convex_polygon(vec![top, br, bl], color, Stroke::NONE));
-    painter.text(
-        Pos2::new(r.center().x, r.center().y + r.height() * 0.10),
-        Align2::CENTER_CENTER,
-        "!",
-        FontId::monospace((r.height() * 0.72).max(7.0)),
-        ON_ACCENT,
-    );
 }
 
 fn status_color(status: AgentStatus) -> Color32 {
@@ -4807,7 +4305,14 @@ mod tests {
             tool: Tool::Select,
             color_hex: theme::SWATCHES[0].to_string(),
             stroke_width: 2.0,
-            show_inspector: true,
+            show_inspector: false,
+            show_item_props: true,
+            view: View::Session,
+            session_pid: None,
+            sidebar_search: String::new(),
+            board_open: true,
+            board_full: false,
+            last_canvas_rect: Rect::NOTHING,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
             initialized_fit: false,
@@ -4865,6 +4370,7 @@ mod tests {
         app.auto_layout(true);
 
         let ctx = egui::Context::default();
+        theme::apply(&ctx);
         let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
         let run_frame = |app: &mut NukeApp| -> Rect {
             let mut canvas_rect = Rect::NOTHING;
@@ -4874,11 +4380,11 @@ mod tests {
             };
             let _ = ctx.run(raw_input, |ctx| {
                 app.poll_scan();
-                app.draw_topbar(ctx);
-                app.draw_board_tabs(ctx);
-                app.draw_inspector(ctx);
-                canvas_rect = ctx.available_rect();
-                app.draw_canvas(ctx);
+                app.draw_sidebar(ctx);
+                app.draw_toolbar(ctx);
+                app.draw_board(ctx);
+                canvas_rect = app.last_canvas_rect;
+                app.draw_center(ctx);
             });
             canvas_rect
         };
@@ -4889,7 +4395,7 @@ mod tests {
         assert!(!app.initialized_fit);
         assert_eq!(app.pan, Vec2::new(80.0, 80.0));
         assert_eq!(app.zoom, 1.0);
-        assert!(rect1.width() <= 1280.0 - 240.0);
+        assert!(rect1.width() <= 1280.0 * 0.6 + 1.0);
 
         // First real scan arrives with Claude + child node extending to column 3 (x = 770 + 236 = 1006)
         let mut c = mk_claude(101, AgentStatus::Working, None);
@@ -4910,7 +4416,7 @@ mod tests {
         let rect2 = run_frame(&mut app);
         assert!(app.has_completed_initial_scan);
         assert!(app.initialized_fit);
-        assert!(rect2.width() <= 1280.0 - 240.0);
+        assert!(rect2.width() <= 1280.0 * 0.6 + 1.0);
 
         for n in &app.graph_nodes {
             let p = app.node_positions[&n.id];
@@ -4934,37 +4440,6 @@ mod tests {
         let _ = run_frame(&mut app);
         assert_eq!(app.pan, Vec2::new(123.0, -45.0));
         assert_eq!(app.zoom, 0.77);
-    }
-
-    #[test]
-    fn claude_node_footer_prioritizes_waiting_over_running_and_prompt() {
-        let mut c = mk_claude(1, AgentStatus::Waiting, None);
-        c.running_cmd = Some("sleep 60".into());
-        c.session.last_prompt = "fix the tests".into();
-        c.session.latest_action = "Bash".into();
-        c.session.waiting_for = "permission to run cargo test".into();
-        assert_eq!(
-            claude_node_footer(&c),
-            ("WAITING: permission to run cargo test".to_string(), false)
-        );
-
-        c.session.waiting_for = "   ".into();
-        assert_eq!(claude_node_footer(&c), ("WAITING".to_string(), false));
-
-        c.session.status = AgentStatus::Working;
-        assert_eq!(
-            claude_node_footer(&c),
-            ("▶ sleep 60".to_string(), true)
-        );
-
-        c.running_cmd = None;
-        assert_eq!(
-            claude_node_footer(&c),
-            ("fix the tests".to_string(), false)
-        );
-
-        c.session.last_prompt.clear();
-        assert_eq!(claude_node_footer(&c), ("Bash".to_string(), false));
     }
 
     #[test]
