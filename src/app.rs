@@ -1018,6 +1018,44 @@ impl NukeApp {
             });
     }
 
+    fn open_in_kitty(&mut self, pid: i32, cwd: &str, is_claude: bool) {
+        // 1. If this process already lives inside a Kitty window in Hyprland, focus it directly
+        if let Some(addr) = find_kitty_window_for_pid(pid) {
+            let _ = Command::new("hyprctl")
+                .args(["dispatch", "focuswindow", &format!("address:{addr}")])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|mut c| thread::spawn(move || { let _ = c.wait(); }));
+            self.toast("Focused Kitty window");
+            return;
+        }
+
+        // 2. Otherwise open a new Kitty window in its CWD (attaching claude agents if headless Claude)
+        let dir = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
+            cwd
+        } else {
+            "/home/devils/NUKE"
+        };
+        let mut cmd = Command::new("kitty");
+        cmd.args(["--directory", dir]);
+        if is_claude {
+            let claude_bin = find_claude_bin();
+            cmd.args(["-e", claude_bin.to_string_lossy().as_ref(), "agents"]);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || { let _ = child.wait(); });
+                self.toast("Opened in Kitty");
+            }
+            Err(e) => self.toast(format!("Kitty error: {e}")),
+        }
+    }
+
     fn draw_claude_launcher(&mut self, ctx: &egui::Context) {
         if !self.launcher.open {
             return;
@@ -1082,10 +1120,13 @@ impl NukeApp {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             match cmd.spawn() {
-                Ok(child) => {
-                    self.toast(format!("Launched Claude (PID {})", child.id()));
+                Ok(mut child) => {
+                    let pid = child.id();
+                    // Reap child off-thread so it never becomes a <defunct> zombie
+                    thread::spawn(move || { let _ = child.wait(); });
+                    self.toast(format!("Launched Claude (PID {pid})"));
                     self.launcher.prompt.clear();
-                    self.launcher.status = format!("Started PID {}", child.id());
+                    self.launcher.status = format!("Started PID {pid}");
                     self.launcher.open = false;
                     self.refresh();
                 }
@@ -1233,16 +1274,42 @@ impl NukeApp {
             });
     }
 
-    fn draw_node_inspector(&self, ui: &mut Ui, nid: &str) {
-        let Some(node) = self.graph_nodes.iter().find(|n| n.id == nid) else {
+    fn draw_node_inspector(&mut self, ui: &mut Ui, nid: &str) {
+        let Some(node) = self.graph_nodes.iter().find(|n| n.id == nid).cloned() else {
             return;
         };
+        let mut open_req: Option<(i32, String, bool)> = None;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(node.badge).monospace().size(11.0).color(node.accent));
             ui.label(egui::RichText::new(&node.title).strong().size(13.5).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let target = match &node.kind {
+                    NodeKind::Claude(ci) => self.state.claudes.get(*ci).map(|c| (c.pid, c.cwd.clone(), true)),
+                    NodeKind::AgySub(ci, ai) => self
+                        .state
+                        .claudes
+                        .get(*ci)
+                        .and_then(|c| c.agys.get(*ai))
+                        .map(|a| (a.pid, a.cwd.clone(), false)),
+                    NodeKind::AgyOrphan(oi) => self.state.orphan_agys.get(*oi).map(|a| (a.pid, a.cwd.clone(), false)),
+                    _ => None,
+                };
+                if let Some((pid, cwd, is_c)) = target {
+                    let (br, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                    let bg = if resp.hovered() { BG_NODE } else { Color32::TRANSPARENT };
+                    ui.painter().rect_filled(br, Rounding::same(4.0), bg);
+                    paint_open_icon(ui.painter(), br.shrink(4.0), if resp.hovered() { Color32::WHITE } else { MUTED });
+                    if resp.on_hover_text("Open in Kitty").clicked() {
+                        open_req = Some((pid, cwd, is_c));
+                    }
+                }
+            });
         });
         ui.separator();
         ui.add_space(4.0);
+        if let Some((pid, cwd, is_c)) = open_req {
+            self.open_in_kitty(pid, &cwd, is_c);
+        }
 
         match &node.kind {
             NodeKind::Root => {
@@ -1791,8 +1858,12 @@ impl NukeApp {
                         });
                         return;
                     }
-                    // 3. Check process nodes
+                    // 3. Check process nodes (open-in-kitty button first, then drag)
                     if let Some(nid) = self.hit_test_node(wp) {
+                        if let Some((pid, cwd, is_c)) = self.hit_test_node_open_btn(wp, &nid) {
+                            self.open_in_kitty(pid, &cwd, is_c);
+                            return;
+                        }
                         let orig = self.node_positions[&nid];
                         self.selected_items.clear();
                         self.selection = Some(Selection::Node(nid.clone()));
@@ -2040,6 +2111,28 @@ impl NukeApp {
         None
     }
 
+    fn hit_test_node_open_btn(&self, world_p: Pos2, nid: &str) -> Option<(i32, String, bool)> {
+        let node = self.graph_nodes.iter().find(|n| n.id == nid)?;
+        let target = match &node.kind {
+            NodeKind::Claude(ci) => self.state.claudes.get(*ci).map(|c| (c.pid, c.cwd.clone(), true)),
+            NodeKind::AgySub(ci, ai) => self
+                .state
+                .claudes
+                .get(*ci)
+                .and_then(|c| c.agys.get(*ai))
+                .map(|a| (a.pid, a.cwd.clone(), false)),
+            NodeKind::AgyOrphan(oi) => self.state.orphan_agys.get(*oi).map(|a| (a.pid, a.cwd.clone(), false)),
+            _ => None,
+        }?;
+        let p = self.node_positions.get(nid)?;
+        let br = Rect::from_min_size(Pos2::new(p.x + node.size.x - 26.0, p.y + 4.0), Vec2::splat(20.0));
+        if br.expand(3.0).contains(world_p) {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
     fn hit_test_node(&self, world_p: Pos2) -> Option<String> {
         for n in self.graph_nodes.iter().rev() {
             if let Some(p) = self.node_positions.get(&n.id) {
@@ -2191,6 +2284,15 @@ impl NukeApp {
                 3.0 * self.zoom,
                 OK,
             );
+
+            // Open-in-Kitty icon button (top-right corner on Claude & AGY nodes)
+            if matches!(n.kind, NodeKind::Claude(_) | NodeKind::AgySub(_, _) | NodeKind::AgyOrphan(_)) {
+                let br = Rect::from_min_size(
+                    Pos2::new(nr.right() - 26.0 * self.zoom, nr.top() + 4.0 * self.zoom),
+                    Vec2::splat(16.0 * self.zoom),
+                );
+                paint_open_icon(painter, br.shrink(2.0 * self.zoom), MUTED);
+            }
 
             // Tiny CPU sparkline (Claude & AGY nodes)
             if n.cpu_hist.len() >= 2 && self.zoom > 0.5 {
@@ -2791,6 +2893,63 @@ fn section_box(ui: &mut Ui, title: &str, body: &str) {
         .show(ui, |ui| {
             ui.label(egui::RichText::new(if body.is_empty() { "—" } else { body }).monospace().size(11.0).color(TEXT));
         });
+}
+
+fn paint_open_icon(painter: &Painter, r: Rect, color: Color32) {
+    let sw = (r.width() * 0.12).max(1.2);
+    let st = Stroke::new(sw, color);
+    // Rounded open-corner box (top-right left open for the arrow)
+    let box_r = Rect::from_min_max(
+        Pos2::new(r.left(), r.top() + r.height() * 0.18),
+        Pos2::new(r.right() - r.width() * 0.18, r.bottom()),
+    );
+    let mid_top = Pos2::new(box_r.left() + box_r.width() * 0.62, box_r.top());
+    let mid_right = Pos2::new(box_r.right(), box_r.top() + box_r.height() * 0.38);
+    painter.line_segment([box_r.left_bottom(), box_r.left_top()], st);
+    painter.line_segment([box_r.left_top(), mid_top], st);
+    painter.line_segment([box_r.left_bottom(), box_r.right_bottom()], st);
+    painter.line_segment([box_r.right_bottom(), mid_right], st);
+    // Diagonal arrow pointing out top-right
+    let a_start = Pos2::new(r.center().x - r.width() * 0.06, r.center().y + r.height() * 0.06);
+    let a_tip = Pos2::new(r.right(), r.top());
+    painter.line_segment([a_start, a_tip], st);
+    painter.line_segment([a_tip, Pos2::new(a_tip.x - r.width() * 0.30, a_tip.y)], st);
+    painter.line_segment([a_tip, Pos2::new(a_tip.x, a_tip.y + r.height() * 0.30)], st);
+}
+
+fn find_kitty_window_for_pid(target_pid: i32) -> Option<String> {
+    let out = Command::new("hyprctl").args(["clients", "-j"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let clients: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
+    let mut kitty_map: HashMap<i32, String> = HashMap::new();
+    for c in clients {
+        if c.get("class").and_then(|v| v.as_str()) == Some("kitty") {
+            if let (Some(pid), Some(addr)) = (
+                c.get("pid").and_then(|v| v.as_i64()),
+                c.get("address").and_then(|v| v.as_str()),
+            ) {
+                kitty_map.insert(pid as i32, addr.to_string());
+            }
+        }
+    }
+    // Walk parent chain from target_pid up to find matching kitty window
+    let mut cur = target_pid;
+    let mut seen = HashSet::new();
+    while cur > 1 && seen.insert(cur) {
+        if let Some(addr) = kitty_map.get(&cur) {
+            return Some(addr.clone());
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{cur}/stat")).ok()?;
+        let rp = stat.rfind(')')?;
+        let rest: Vec<&str> = stat[rp + 2..].split_whitespace().collect();
+        if rest.len() < 2 {
+            break;
+        }
+        cur = rest[1].parse::<i32>().ok()?;
+    }
+    None
 }
 
 fn find_claude_bin() -> std::path::PathBuf {

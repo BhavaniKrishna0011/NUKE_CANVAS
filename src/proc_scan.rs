@@ -162,6 +162,9 @@ impl ProcScanner {
                 if rest.len() < 22 {
                     continue;
                 }
+                if matches!(rest[0], "Z" | "X" | "x") {
+                    continue;
+                }
                 let ppid = rest[1].parse::<i32>().unwrap_or(0);
                 let utime = rest[11].parse::<u64>().unwrap_or(0);
                 let stime = rest[12].parse::<u64>().unwrap_or(0);
