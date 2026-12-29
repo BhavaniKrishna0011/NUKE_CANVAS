@@ -20,7 +20,8 @@
 | `src/app/chat_view.rs`, `room_view.rs` | Conversation, message box, room, message lines. |
 | `src/app/board_io.rs` | Saver thread: locked merge, outside changes, room, sending. |
 | `src/cards.rs` | Live cards: one file each, validation, reading a progress source. |
-| `src/app/cards_view.rs` | Cards floating on the canvas, linked to sessions; their reader thread. |
+| `src/app/cards_view.rs` | Cards floating on the canvas, linked to sessions; their reader thread and choice answers. |
+| `src/app/cards_draw.rs` | Chart and image-compare drawing. |
 | `src/app/layout.rs` | Dragged positions of tags and cards (`hub/layout.json`). |
 | `src/app/files.rs` | Cards for sent files, previews made off the UI thread, opening. |
 | `src/app/docs.rs` | Tabs beside the board and the markdown reader. |

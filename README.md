@@ -55,6 +55,12 @@ Claude Code asks you to confirm this once at start-up. Limits:
 - Do not run an older NUKE on the same hub: it does not lock the board files and drops the author fields when it saves.
 - Messages between agents are read from the sending session's transcript. A message sent with no matching running session is not shown.
 
+Besides progress, numbers, checklists, tables and messages, a card can be:
+
+- **Choice:** a question with 2 to 4 buttons. Your click is sent to the session that asked. Only sessions started live from NUKE can show one.
+- **Chart:** a bar or line graph with up to 20 points and 3 series. Hover a column for its values.
+- **Compare:** two images side by side, reloaded when the files change.
+
 ## Features
 
 ### Live Agent Monitoring
