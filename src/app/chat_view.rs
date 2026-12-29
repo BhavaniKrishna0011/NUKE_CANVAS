@@ -4,7 +4,7 @@ use super::hub;
 use super::PasteTrigger;
 use super::icons::{self, Icon};
 use super::room_view::Direct;
-use super::{board_io, short_name, NukeApp};
+use super::{board_io, launch, short_name, NukeApp};
 use crate::board::BoardItem;
 use crate::chat::{self, Tool, Turn};
 use crate::proc_scan::{AgentStatus, ClaudeInfo};
@@ -783,6 +783,7 @@ impl NukeApp {
                 .desired_width(f32::INFINITY),
         );
         let mut send = enter;
+        command_menu(ui, id, &mut draft);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -798,7 +799,12 @@ impl NukeApp {
             });
         });
         let attached = self.attached.get(&c.pid).map_or(&[][..], Vec::as_slice);
-        if let Some(text) = send.then(|| compose(&draft, attached)).flatten() {
+        if let Some(command) = send.then(|| launch::command_of(&draft)).flatten() {
+            // A command only works typed into the session's terminal.
+            if self.send_command(c, command.to_string()) {
+                draft.clear();
+            }
+        } else if let Some(text) = send.then(|| compose(&draft, attached)).flatten() {
             let _ = self.board_tx.send(board_io::Command::Send { pid: c.pid as u32, text: text.clone() });
             self.pending.push(Pending { pid: c.pid, text, sent: Instant::now() });
             self.attached.remove(&c.pid);
@@ -806,6 +812,34 @@ impl NukeApp {
         }
         // A failed send may have put text back while this frame ran.
         self.drafts.entry(c.pid).or_insert(draft);
+    }
+
+    /// Types a slash command into the session's terminal. False keeps it in the box.
+    fn send_command(&mut self, c: &ClaudeInfo, command: String) -> bool {
+        let Some((session, _)) = launch::session_of(launch::SOCKET, c.pid) else {
+            self.toast("Not sent: commands work only in sessions NUKE started.");
+            return false;
+        };
+        if c.session.status == AgentStatus::Waiting || !launch::ready_for_command(launch::SOCKET, &session) {
+            self.toast("Not sent: the terminal is asking something or has text typed in it. Use Open in Terminal.");
+            return false;
+        }
+        let (tx, ctx) = (self.notices.0.clone(), self.egui_ctx.clone());
+        let (pid, cwd) = (c.pid, c.cwd.clone());
+        std::thread::spawn(move || {
+            let said = match launch::type_command(launch::SOCKET, &session, &command) {
+                Ok(launch::Typed::Done(Some(reply))) => reply,
+                Ok(launch::Typed::Done(None)) => ["Typed ", &command, " into the session."].concat(),
+                Ok(launch::Typed::Menu) => {
+                    let opened = super::show_in_terminal(pid, &cwd, true, None);
+                    [&command, " opened a menu. ", &opened, "."].concat()
+                }
+                Err(e) => e,
+            };
+            let _ = tx.send(said);
+            ctx.request_repaint();
+        });
+        true
     }
 
     fn attach_clipboard_image(&mut self, pid: i32) {
@@ -872,6 +906,46 @@ impl NukeApp {
             }
         });
         resp.response.on_hover_text("Mention an agent");
+    }
+}
+
+/// Offered while a command is being typed. `/model` with a name switches without a menu.
+const COMMANDS: [(&str, &str); 8] = [
+    ("/model opus", "Switch model (also the default for new sessions)"),
+    ("/model sonnet", "Switch model (also the default for new sessions)"),
+    ("/model haiku", "Switch model (also the default for new sessions)"),
+    ("/model fable", "Switch model (also the default for new sessions)"),
+    ("/model opusplan", "Opus to plan, Sonnet to do"),
+    ("/model", "Choose in the terminal"),
+    ("/compact", "Summarise the conversation to free up space"),
+    ("/usage", "Show plan limits, in the terminal"),
+];
+
+fn matching(draft: &str) -> impl Iterator<Item = &'static (&'static str, &'static str)> + '_ {
+    let typing = draft.starts_with('/') && !draft.contains('\n');
+    COMMANDS.iter().filter(move |(c, _)| typing && c.starts_with(draft) && *c != draft)
+}
+
+/// The commands that match what is in the box; a click fills it in.
+fn command_menu(ui: &mut Ui, id: egui::Id, draft: &mut String) {
+    let mut picked = None;
+    for (command, about) in matching(draft) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let name = egui::RichText::new(*command).monospace().size(13.0).color(TEXT);
+            if ui.add(egui::Button::new(name).frame(false)).clicked() {
+                picked = Some(*command);
+            }
+            ui.label(egui::RichText::new(*about).size(12.0).color(TEXT_3));
+        });
+    }
+    if let Some(command) = picked {
+        *draft = command.to_string();
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let end = egui::text::CCursor::new(draft.chars().count());
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(ui.ctx(), id);
+        ui.memory_mut(|m| m.request_focus(id));
     }
 }
 

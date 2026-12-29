@@ -38,6 +38,10 @@ claude mcp add --scope user nuke -- "$PWD/target/release/nuke-mcp"
 ```
 The name must be `nuke`: NUKE looks for `server:nuke`, and messages arrive tagged `source="nuke"`.
 
+### Slash commands
+
+In a session NUKE started, a message beginning with `/`, such as `/model opus` or `/compact`, is typed into that session's terminal, and typing `/` lists common ones. NUKE sends nothing while the terminal is asking something or has text in it. If a command opens a menu, such as a bare `/model`, NUKE opens the terminal. `/model <name>` also changes the default model for new sessions.
+
 ### Sending messages to a session (research preview)
 NUKE can send to a session only if it was started with the channel enabled:
 ```bash

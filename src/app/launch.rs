@@ -100,11 +100,159 @@ pub fn session_of(socket: &str, pid: i32) -> Option<(String, Option<i32>)> {
     None
 }
 
+/// The draft as a slash command: one line starting `/name`. A path such as `/home/x` is not one.
+pub fn command_of(draft: &str) -> Option<&str> {
+    let line = draft.trim();
+    let name = line.strip_prefix('/')?.split(' ').next()?;
+    let named = name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_:".contains(c));
+    (named && !line.contains('\n')).then_some(line)
+}
+
+/// The text of a captured line, each character marked if it is dim or inverse.
+fn styled(line: &str) -> Vec<(char, bool)> {
+    let mut out = Vec::new();
+    let (mut dim, mut inverse) = (false, false);
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push((c, dim || inverse));
+            continue;
+        }
+        if chars.next() != Some('[') {
+            continue;
+        }
+        let mut params = String::new();
+        let end = chars.by_ref().find(|c| {
+            let last = c.is_ascii_alphabetic();
+            if !last {
+                params.push(*c);
+            }
+            last
+        });
+        if end != Some('m') {
+            continue;
+        }
+        let mut params = params.split(';');
+        while let Some(p) = params.next() {
+            match p {
+                "" | "0" => (dim, inverse) = (false, false),
+                "2" => dim = true,
+                "22" => dim = false,
+                "7" => inverse = true,
+                "27" => inverse = false,
+                // A colour: its numbers are not styles.
+                "38" | "48" => {
+                    let skip = if params.next() == Some("5") { 1 } else { 3 };
+                    params.by_ref().take(skip).for_each(drop);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether the screen shows Claude's message box, empty, with the cursor in it. Anything
+/// else (a permission prompt, a menu, half-typed text) must not get an Enter.
+pub fn box_is_empty(screen: &str, cursor: (usize, usize)) -> bool {
+    let lines: Vec<Vec<(char, bool)>> = screen.lines().map(styled).collect();
+    let (x, y) = cursor;
+    let rule = |i: usize| lines.get(i).and_then(|l| l.first()).is_some_and(|c| c.0 == '─');
+    let Some(line) = lines.get(y) else { return false };
+    x == 2
+        && y > 0
+        && rule(y - 1)
+        && rule(y + 1)
+        && line.first().is_some_and(|c| c.0 == '❯')
+        // Only a greyed suggestion may follow.
+        && line.iter().skip(1).all(|&(c, faint)| faint || c.is_whitespace())
+}
+
+fn look(socket: &str, session: &str) -> Option<(String, (usize, usize))> {
+    let screen = output(tmux(socket).args(["capture-pane", "-p", "-e", "-t", session]))?;
+    let at = output(tmux(socket).args(["display-message", "-p", "-t", session, "#{cursor_x} #{cursor_y}"]))?;
+    let (x, y) = at.trim().split_once(' ')?;
+    Some((screen, (x.parse().ok()?, y.parse().ok()?)))
+}
+
+pub fn ready_for_command(socket: &str, session: &str) -> bool {
+    look(socket, session).is_some_and(|(screen, cursor)| box_is_empty(&screen, cursor))
+}
+
+/// What a command did, as far as the screen shows.
+#[derive(Debug, PartialEq)]
+pub enum Typed {
+    /// The message box is back; holds the command's reply line, if it printed one.
+    Done(Option<String>),
+    /// Something else took over the screen, such as a picker or a question.
+    Menu,
+}
+
+/// The `⎿` line under the newest echo of `command`.
+fn reply_to(screen: &str, command: &str) -> Option<String> {
+    let lines: Vec<String> = screen.lines().map(|l| styled(l).into_iter().map(|c| c.0).collect()).collect();
+    let echo = ["❯ ", command].concat();
+    let at = lines.iter().rposition(|l| l.replace('\u{a0}', " ").trim_end() == echo)?;
+    let reply = lines.get(at + 1)?.trim().strip_prefix('⎿')?.trim();
+    (!reply.is_empty()).then(|| reply.to_string())
+}
+
+/// Types `command` into the session and presses Enter. Call only after
+/// `ready_for_command`, and off the UI thread.
+pub fn type_command(socket: &str, session: &str, command: &str) -> Result<Typed, String> {
+    let send = |args: &[&str]| {
+        output(tmux(socket).args(["send-keys", "-t", session]).args(args)).ok_or("The session has ended.")
+    };
+    send(&["-l", "--", command])?;
+    thread::sleep(Duration::from_millis(300));
+    send(&["Enter"])?;
+    thread::sleep(Duration::from_millis(1500));
+    let (screen, cursor) = look(socket, session).ok_or("The session has ended.")?;
+    Ok(match box_is_empty(&screen, cursor) {
+        true => Typed::Done(reply_to(&screen, command)),
+        false => Typed::Menu,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const WARNING: &str = "  WARNING: Loading development channels\n  --dangerously-load-development-channels is for local channel development only.\n  Channels: server:nuke\n  ❯ 1. I am using this for local development\n    2. Exit\n";
+
+    #[test]
+    fn a_command_is_one_line_naming_a_command() {
+        assert_eq!(command_of(" /model opus "), Some("/model opus"));
+        assert_eq!(command_of("/mcp__nuke__x"), Some("/mcp__nuke__x"));
+        for not in ["/home/x/file", "hello /model", "/", "/model\nmore", "/Model"] {
+            assert_eq!(command_of(not), None, "{not}");
+        }
+    }
+
+    const RULE: &str = "\x1b[38;5;244m────────\x1b[39m";
+
+    fn screen(prompt: &str) -> String {
+        [RULE, prompt, RULE, "  auto mode on"].join("\n")
+    }
+
+    #[test]
+    fn only_an_empty_message_box_takes_a_command() {
+        assert!(box_is_empty(&screen("❯\u{a0}"), (2, 1)));
+        assert!(box_is_empty(&screen("❯\u{a0}\x1b[2mremove the coral\x1b[0m"), (2, 1)));
+        assert!(box_is_empty(&screen("❯\u{a0}\x1b[7mT\x1b[0;2mry this\x1b[0m"), (2, 1)));
+        assert!(!box_is_empty(&screen("❯\u{a0}half typed"), (12, 1)));
+        assert!(!box_is_empty(&screen("❯\u{a0}half typed"), (2, 1)), "cursor moved home");
+        assert!(!box_is_empty(&screen("❯\u{a0}\x1b[38;5;2mcoloured\x1b[0m"), (2, 1)));
+        assert!(!box_is_empty("Do you want to proceed?\n❯ 1. Yes\n  2. No\n", (2, 1)));
+    }
+
+    #[test]
+    fn the_reply_is_the_line_under_the_echo() {
+        let said = "❯ /model opus\n  ⎿  Set model to Opus\n";
+        assert_eq!(reply_to(said, "/model opus").as_deref(), Some("Set model to Opus"));
+        assert_eq!(reply_to(said, "/compact"), None);
+    }
 
     #[test]
     fn only_the_nuke_warning_is_answered() {
