@@ -28,8 +28,13 @@ Agents put things in front of you with `show` (and remove them with `dismiss`). 
 | `checklist` | steps: pending, running, done, failed | `steps` |
 | `table` | up to 6 columns, 20 rows | `columns`, `rows` |
 | `message` | a line marked info, ok, warn or error | `text`, `level` |
+| `choice` | a question with 2 to 4 buttons | `text`, `options` |
+| `chart` | bar or line chart, up to 20 points and 3 series | `style`, `labels`, `series` |
+| `compare` | two images side by side | `before`, `after`, `captions` |
 
 A progress `source` is an absolute file path or an `http://localhost` URL that NUKE re-reads every two seconds, so a long job needs one call. It takes JSON (`done`, `total`, `eta_seconds`, `note`) or a line such as `51/240 frames, about 26 min left`. NUKE only reads it; it never runs anything.
+
+Clicking a button on a `choice` card sends the answer to the session that asked, as a message starting `[card]`, and a card can be answered once. Only live sessions started by NUKE can receive clicks. `compare` takes absolute image paths.
 
 ### Register `nuke-mcp` (once)
 ```bash
