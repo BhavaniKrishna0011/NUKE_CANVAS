@@ -1,9 +1,12 @@
+pub(crate) use commands::PROBE_SETTINGS;
+
 mod board_io;
 mod board_pane;
 mod cards_draw;
 mod cards_view;
 mod docs;
 mod chat_view;
+mod commands;
 mod files;
 mod hub;
 mod room_view;
@@ -371,6 +374,8 @@ pub struct NukeApp {
     /// Copies, so an attachment stays when the board is switched.
     attached: HashMap<i32, Vec<BoardItem>>,
     pending: Vec<chat_view::Pending>,
+    /// Slash commands offered over the message box.
+    commands: commands::Menu,
 
     // The room, and messages between agents (see `room_view`).
     room: std::sync::Arc<Vec<nuke_desktop::room::Record>>,
@@ -545,6 +550,7 @@ impl NukeApp {
             drafts: HashMap::new(),
             attached: HashMap::new(),
             pending: Vec::new(),
+            commands: Default::default(),
             room: Default::default(),
             room_seen: 0,
             room_loaded: false,
@@ -4941,6 +4947,7 @@ mod tests {
             drafts: HashMap::new(),
             attached: HashMap::new(),
             pending: Vec::new(),
+            commands: Default::default(),
             room: Default::default(),
             room_seen: 0,
             room_loaded: false,

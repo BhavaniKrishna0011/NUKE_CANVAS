@@ -1,6 +1,7 @@
 //! Live sessions: interactive Claude in a detached tmux session, so it runs without a
 //! window and still receives messages (`--bg` drops them).
 
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -100,13 +101,14 @@ pub fn session_of(socket: &str, pid: i32) -> Option<(String, Option<i32>)> {
     None
 }
 
-/// The draft as a slash command: one line starting `/name`. A path such as `/home/x` is not one.
+/// The draft as a slash command: `/name`, then any arguments. A path such as `/home/x` is
+/// not one.
 pub fn command_of(draft: &str) -> Option<&str> {
-    let line = draft.trim();
-    let name = line.strip_prefix('/')?.split(' ').next()?;
-    let named = name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_:".contains(c));
-    (named && !line.contains('\n')).then_some(line)
+    let command = draft.trim();
+    let name = command.strip_prefix('/')?.split(char::is_whitespace).next()?;
+    let named = name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_:.".contains(c));
+    named.then_some(command)
 }
 
 /// The text of a captured line, each character marked if it is dim or inverse.
@@ -194,7 +196,7 @@ pub enum Typed {
 /// The command Enter would run in place of `command`: the highlighted, indented entry of
 /// the suggestion list, when it names something else.
 fn suggestion(screen: &str, command: &str) -> Option<String> {
-    let typed = command.split(' ').next()?;
+    let typed = command.split(char::is_whitespace).next()?;
     let offered = screen.lines().find_map(|l| {
         let text: String = styled(l).into_iter().map(|c| c.0).collect();
         let entry = text.strip_prefix(' ')?.trim_start().strip_prefix("❯ ")?;
@@ -206,10 +208,25 @@ fn suggestion(screen: &str, command: &str) -> Option<String> {
 /// The `⎿` line under the newest echo of `command`.
 fn reply_to(screen: &str, command: &str) -> Option<String> {
     let lines: Vec<String> = screen.lines().map(|l| styled(l).into_iter().map(|c| c.0).collect()).collect();
-    let echo = ["❯ ", command].concat();
+    let echo = ["❯ ", command.lines().next()?].concat();
     let at = lines.iter().rposition(|l| l.replace('\u{a0}', " ").trim_end() == echo)?;
     let reply = lines.get(at + 1)?.trim().strip_prefix('⎿')?.trim();
     (!reply.is_empty()).then(|| reply.to_string())
+}
+
+fn paste(socket: &str, session: &str, text: &str) -> Result<(), String> {
+    let failed = || "Could not paste into the session.".to_string();
+    let mut load = tmux(socket)
+        .args(["load-buffer", "-b", "nuke", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|_| failed())?;
+    let wrote = load.stdin.take().is_some_and(|mut pipe| pipe.write_all(text.as_bytes()).is_ok());
+    if !load.wait().is_ok_and(|s| s.success()) || !wrote {
+        return Err(failed());
+    }
+    // `-p` brackets the paste, `-d` drops the buffer afterwards.
+    output(tmux(socket).args(["paste-buffer", "-p", "-d", "-b", "nuke", "-t", session])).map(drop).ok_or_else(failed)
 }
 
 /// Types `command` into the session and presses Enter. Call only after
@@ -219,7 +236,13 @@ pub fn type_command(socket: &str, session: &str, command: &str) -> Result<Typed,
         output(tmux(socket).args(["send-keys", "-t", session]).args(args)).ok_or("The session has ended.")
     };
     // The space closes the suggestion list after a whole name.
-    send(&["-l", "--", &[command, " "].concat()])?;
+    let typed = [command, " "].concat();
+    if command.contains('\n') {
+        // Pasted, so that a new line does not send what is there so far.
+        paste(socket, session, &typed)?;
+    } else {
+        send(&["-l", "--", &typed])?;
+    }
     thread::sleep(Duration::from_millis(500));
     let (screen, _) = look(socket, session).ok_or("The session has ended.")?;
     if let Some(offered) = suggestion(&screen, command) {
@@ -249,7 +272,8 @@ mod tests {
     fn a_command_is_one_line_naming_a_command() {
         assert_eq!(command_of(" /model opus "), Some("/model opus"));
         assert_eq!(command_of("/mcp__nuke__x"), Some("/mcp__nuke__x"));
-        for not in ["/home/x/file", "hello /model", "/", "/model\nmore", "/Model"] {
+        assert_eq!(command_of("/plan one\ntwo"), Some("/plan one\ntwo"));
+        for not in ["/home/x/file", "hello /model", "/", "// a comment", "/*"] {
             assert_eq!(command_of(not), None, "{not}");
         }
     }

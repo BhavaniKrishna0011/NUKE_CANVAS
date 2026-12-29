@@ -769,6 +769,8 @@ impl NukeApp {
         } else {
             self.composer_paste.reset();
         }
+        let cwd = std::path::Path::new(&c.cwd);
+        let menu = self.commands.show(ui, id, &mut draft, cwd, super::find_claude_bin);
         // Enter sends; Shift+Enter is left to the text field for a new line.
         let focused = ui.memory(|m| m.has_focus(id));
         let enter = focused && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter));
@@ -782,8 +784,11 @@ impl NukeApp {
                 .desired_rows(1)
                 .desired_width(f32::INFINITY),
         );
-        let mut send = enter;
-        command_menu(ui, id, &mut draft);
+        // While the list is open these keys belong to it, not to egui's focus movement.
+        let open = self.commands.open;
+        let filter = egui::EventFilter { tab: open, horizontal_arrows: true, vertical_arrows: true, escape: open };
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+        let mut send = enter || menu.run;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -909,46 +914,6 @@ impl NukeApp {
             }
         });
         resp.response.on_hover_text("Mention an agent");
-    }
-}
-
-/// Offered while a command is being typed. `/model` with a name switches without a menu.
-const COMMANDS: [(&str, &str); 8] = [
-    ("/model opus", "Switch model (also the default for new sessions)"),
-    ("/model sonnet", "Switch model (also the default for new sessions)"),
-    ("/model haiku", "Switch model (also the default for new sessions)"),
-    ("/model fable", "Switch model (also the default for new sessions)"),
-    ("/model opusplan", "Opus to plan, Sonnet to do"),
-    ("/model", "Choose in the terminal"),
-    ("/compact", "Summarise the conversation to free up space"),
-    ("/usage", "Show plan limits, in the terminal"),
-];
-
-fn matching(draft: &str) -> impl Iterator<Item = &'static (&'static str, &'static str)> + '_ {
-    let typing = draft.starts_with('/') && !draft.contains('\n');
-    COMMANDS.iter().filter(move |(c, _)| typing && c.starts_with(draft) && *c != draft)
-}
-
-/// The commands that match what is in the box; a click fills it in.
-fn command_menu(ui: &mut Ui, id: egui::Id, draft: &mut String) {
-    let mut picked = None;
-    for (command, about) in matching(draft) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            let name = egui::RichText::new(*command).monospace().size(13.0).color(TEXT);
-            if ui.add(egui::Button::new(name).frame(false)).clicked() {
-                picked = Some(*command);
-            }
-            ui.label(egui::RichText::new(*about).size(12.0).color(TEXT_3));
-        });
-    }
-    if let Some(command) = picked {
-        *draft = command.to_string();
-        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-        let end = egui::text::CCursor::new(draft.chars().count());
-        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
-        state.store(ui.ctx(), id);
-        ui.memory_mut(|m| m.request_focus(id));
     }
 }
 

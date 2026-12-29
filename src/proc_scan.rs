@@ -296,6 +296,10 @@ impl ProcScanner {
             .values()
             .filter(|p| {
                 if p.comm == "claude" {
+                    // NUKE's own short-lived question for the command list.
+                    if p.cmdline.iter().any(|a| a == crate::app::PROBE_SETTINGS) {
+                        return false;
+                    }
                     // Filter out viewer TUIs like `claude agents`, `claude attach <id>`, `claude logs <id>`
                     let first_arg = p.cmdline.get(1).map(|s| s.as_str());
                     if matches!(first_arg, Some("agents" | "attach" | "logs" | "stop" | "rm"))
