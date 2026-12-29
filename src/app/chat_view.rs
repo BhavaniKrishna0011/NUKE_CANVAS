@@ -834,6 +834,9 @@ impl NukeApp {
                     let opened = super::show_in_terminal(pid, &cwd, true, None);
                     [&command, " opened a menu. ", &opened, "."].concat()
                 }
+                Ok(launch::Typed::Suggests(other)) => {
+                    ["Not run: ", &command, " is not a whole command. Claude suggests ", &other, "."].concat()
+                }
                 Err(e) => e,
             };
             let _ = tx.send(said);

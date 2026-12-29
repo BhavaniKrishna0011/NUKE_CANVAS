@@ -187,6 +187,20 @@ pub enum Typed {
     Done(Option<String>),
     /// Something else took over the screen, such as a picker or a question.
     Menu,
+    /// The name is not a whole command, so nothing was run; holds the one Claude offered.
+    Suggests(String),
+}
+
+/// The command Enter would run in place of `command`: the highlighted, indented entry of
+/// the suggestion list, when it names something else.
+fn suggestion(screen: &str, command: &str) -> Option<String> {
+    let typed = command.split(' ').next()?;
+    let offered = screen.lines().find_map(|l| {
+        let text: String = styled(l).into_iter().map(|c| c.0).collect();
+        let entry = text.strip_prefix(' ')?.trim_start().strip_prefix("❯ ")?;
+        entry.starts_with('/').then(|| entry.split(' ').next().map(str::to_string))?
+    })?;
+    (offered != typed).then_some(offered)
 }
 
 /// The `⎿` line under the newest echo of `command`.
@@ -204,13 +218,23 @@ pub fn type_command(socket: &str, session: &str, command: &str) -> Result<Typed,
     let send = |args: &[&str]| {
         output(tmux(socket).args(["send-keys", "-t", session]).args(args)).ok_or("The session has ended.")
     };
-    send(&["-l", "--", command])?;
-    thread::sleep(Duration::from_millis(300));
+    // The space closes the suggestion list after a whole name.
+    send(&["-l", "--", &[command, " "].concat()])?;
+    thread::sleep(Duration::from_millis(500));
+    let (screen, _) = look(socket, session).ok_or("The session has ended.")?;
+    if let Some(offered) = suggestion(&screen, command) {
+        // Ctrl+U takes back only what was just typed.
+        send(&["C-u"])?;
+        return Ok(Typed::Suggests(offered));
+    }
     send(&["Enter"])?;
     thread::sleep(Duration::from_millis(1500));
     let (screen, cursor) = look(socket, session).ok_or("The session has ended.")?;
     Ok(match box_is_empty(&screen, cursor) {
-        true => Typed::Done(reply_to(&screen, command)),
+        true => Typed::Done(reply_to(&screen, command).or_else(|| {
+            let unknown = ["Unknown command: ", command.split(' ').next()?].concat();
+            screen.contains(&unknown).then_some(unknown)
+        })),
         false => Typed::Menu,
     })
 }
@@ -245,6 +269,14 @@ mod tests {
         assert!(!box_is_empty(&screen("❯\u{a0}half typed"), (2, 1)), "cursor moved home");
         assert!(!box_is_empty(&screen("❯\u{a0}\x1b[38;5;2mcoloured\x1b[0m"), (2, 1)));
         assert!(!box_is_empty("Do you want to proceed?\n❯ 1. Yes\n  2. No\n", (2, 1)));
+    }
+
+    #[test]
+    fn a_half_typed_name_is_not_run_as_the_suggestion() {
+        let list = "  ❯ /context   Show what fills the context\n    /context-engineering\n❯\u{a0}/contex";
+        assert_eq!(suggestion(list, "/contex").as_deref(), Some("/context"));
+        assert_eq!(suggestion(list, "/context all"), None);
+        assert_eq!(suggestion("❯ /context\n  ⎿  Context usage\n❯\u{a0}/zz", "/zz"), None, "history is not a list");
     }
 
     #[test]
