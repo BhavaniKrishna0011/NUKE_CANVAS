@@ -2,6 +2,7 @@
 
 use crate::chat::{Tool, Turn};
 use crate::proc_scan::{AgentStatus, ClaudeInfo};
+use std::collections::HashSet;
 
 const TAG: &str = "[#hub] ";
 /// Sent with every hub message, so sessions started before this change follow it too.
@@ -24,10 +25,33 @@ pub fn recipients(claudes: &[ClaudeInfo], text: &str) -> (Vec<u32>, String) {
     pick(&members, text)
 }
 
+/// The names written after an `@`. Where one name starts another, the longest that fits wins.
+fn mentions<'a>(text: &str, names: impl Iterator<Item = &'a str> + Clone) -> HashSet<&'a str> {
+    let word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    let ends = |after: &str| {
+        let mut chars = after.chars();
+        match chars.next() {
+            // A full stop ends a sentence unless more of a name follows.
+            Some('.') => !chars.next().is_some_and(word),
+            next => !next.is_some_and(word),
+        }
+    };
+    text.match_indices('@')
+        .filter_map(|(at, _)| {
+            let rest = &text[at + 1..];
+            names
+                .clone()
+                .filter(|n| !n.is_empty() && rest.strip_prefix(n).is_some_and(ends))
+                .max_by_key(|n| n.len())
+        })
+        .collect()
+}
+
 fn pick(members: &[(u32, &str, bool, AgentStatus)], text: &str) -> (Vec<u32>, String) {
+    let named = mentions(text, members.iter().map(|m| m.1));
     let (mut pids, mut to, mut deaf, mut idle) = (Vec::new(), Vec::new(), Vec::new(), 0);
     for &(pid, name, live, status) in members {
-        let mentioned = text.contains(&["@", name].concat());
+        let mentioned = named.contains(name);
         let active = matches!(status, AgentStatus::Working | AgentStatus::Waiting);
         match (mentioned || active, live) {
             (true, true) => {
@@ -146,5 +170,16 @@ mod tests {
         // Replied in the middle of other work: the question goes, the work stays.
         let view = session_view(&[asked(), answer(&["Built."], &["Bash", "mcp__nuke__room_post"])]);
         assert!(matches!(&view[..], [Item::Turn(Turn::Assistant { text, .. })] if text == &["Built."]));
+    }
+
+    #[test]
+    fn a_mention_names_one_session_not_its_prefixes() {
+        use AgentStatus::Idle;
+        let members = [(1, "api", true, Idle), (2, "api-worker", true, Idle), (3, "NUKE", true, Idle), (4, "NUKE redesign", true, Idle)];
+        assert_eq!(pick(&members, "@api-worker go").0, [2]);
+        assert_eq!(pick(&members, "ask @api.").0, [1]);
+        assert_eq!(pick(&members, "@NUKE redesign look").0, [4]);
+        assert_eq!(pick(&members, "@NUKE, @api").0, [1, 3]);
+        assert_eq!(pick(&members, "@apix").0, [] as [u32; 0]);
     }
 }

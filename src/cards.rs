@@ -70,6 +70,9 @@ pub struct Card {
     /// The `claude` process that showed it, to link the card to its session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// Set when another running session of the same name already holds this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u32>,
     /// The agent's own name for this card; showing it again replaces it.
     pub key: String,
     pub title: String,
@@ -84,7 +87,11 @@ pub struct Card {
 
 impl Card {
     pub fn id(&self) -> String {
-        card_id(&self.from, &self.key)
+        let id = card_id(&self.from, &self.key);
+        match self.slot {
+            Some(pid) => own_id(&id, pid),
+            None => id,
+        }
     }
 
     /// Rejects what would not fit on a card, saying what would.
@@ -147,6 +154,19 @@ fn card_id(from: &str, key: &str) -> String {
     [clean(from), clean(key)].join("--")
 }
 
+fn own_id(id: &str, pid: u32) -> String {
+    [id, "--", &pid.to_string()].concat()
+}
+
+fn read_in(base: &Path, id: &str) -> Option<Card> {
+    serde_json::from_str(&fs::read_to_string(file_in(base, id)).ok()?).ok()
+}
+
+/// Whether the card is held by a running process other than `pid`.
+fn held_by_another(card: &Card, pid: u32) -> bool {
+    card.pid.is_some_and(|p| p != pid && Path::new("/proc").join(p.to_string()).exists())
+}
+
 fn file_in(base: &Path, id: &str) -> PathBuf {
     dir_in(base).join([id, ".json"].concat())
 }
@@ -155,14 +175,29 @@ pub fn put_in(base: &Path, card: &Card) -> Result<(), String> {
     card.check()?;
     let err = |e: std::io::Error| e.to_string();
     fs::create_dir_all(dir_in(base)).map_err(err)?;
+    let mut card = card.clone();
+    card.slot = card.pid.filter(|&pid| {
+        let shared = card_id(&card.from, &card.key);
+        file_in(base, &own_id(&shared, pid)).exists()
+            || read_in(base, &shared).is_some_and(|c| held_by_another(&c, pid))
+    });
     let id = card.id();
     let tmp = dir_in(base).join([&id, ".", &std::process::id().to_string(), ".tmp"].concat());
-    fs::write(&tmp, serde_json::to_string(card).map_err(|e| e.to_string())?).map_err(err)?;
+    fs::write(&tmp, serde_json::to_string(&card).map_err(|e| e.to_string())?).map_err(err)?;
     fs::rename(tmp, file_in(base, &id)).map_err(err)
 }
 
 pub fn remove_in(base: &Path, id: &str) -> bool {
     fs::remove_file(file_in(base, id)).is_ok()
+}
+
+/// Removes the card the session with this `claude` pid showed under `key`.
+pub fn remove_mine_in(base: &Path, from: &str, key: &str, pid: u32) -> bool {
+    let shared = card_id(from, key);
+    if remove_in(base, &own_id(&shared, pid)) {
+        return true;
+    }
+    !read_in(base, &shared).is_some_and(|c| held_by_another(&c, pid)) && remove_in(base, &shared)
 }
 
 pub fn id_of(from: &str, key: &str) -> String {
@@ -260,6 +295,7 @@ mod tests {
         Card {
             from: "render".into(),
             pid: None,
+            slot: None,
             key: "shot 1".into(),
             title: "Render".into(),
             updated: 1,
@@ -300,5 +336,32 @@ mod tests {
         assert!(matches!(&body, Body::Progress { done: Some(d), total: Some(t), eta_seconds: Some(1572), .. } if *d == 51.0 && *t == 240.0));
         apply_source(&mut body, r#"{"done":60,"eta_seconds":30,"note":"almost"}"#);
         assert!(matches!(&body, Body::Progress { done: Some(d), eta_seconds: Some(30), note, .. } if *d == 60.0 && note == "almost"));
+    }
+
+    #[test]
+    fn two_live_sessions_with_one_name_keep_their_own_cards() {
+        let dir = std::env::temp_dir().join(crate::board::new_id("nuke-cards"));
+        // Both pids are running processes: this one and its parent.
+        let (a, b) = (std::process::id(), std::os::unix::process::parent_id());
+        let mut card = progress(None);
+        card.pid = Some(a);
+        put_in(&dir, &card).unwrap();
+        card.pid = Some(b);
+        card.title = "Other".into();
+        put_in(&dir, &card).unwrap();
+        put_in(&dir, &card).unwrap();
+        let listed = list_in(&dir);
+        assert_eq!(listed.len(), 2);
+        assert_ne!(listed[0].id(), listed[1].id());
+        assert!(remove_mine_in(&dir, "render", "shot 1", b));
+        assert_eq!(list_in(&dir)[0].pid, Some(a));
+        // A dead session's card is taken over, not duplicated.
+        card.key = "shot 2".into();
+        card.pid = Some(u32::MAX);
+        put_in(&dir, &card).unwrap();
+        card.pid = Some(b);
+        put_in(&dir, &card).unwrap();
+        assert_eq!(list_in(&dir).iter().filter(|c| c.key == "shot 2").count(), 1);
+        let _ = fs::remove_dir_all(dir);
     }
 }

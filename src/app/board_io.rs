@@ -141,7 +141,7 @@ impl NukeApp {
                 Reply::SendFailed { pid, text } => {
                     let pid = pid as i32;
                     self.pending.retain(|p| !(p.pid == pid && p.text == text));
-                    self.drafts.insert(pid, text);
+                    super::chat_view::restore_draft(&mut self.drafts, pid, text);
                     self.toast("Not sent: the session is no longer listening.".to_string());
                 }
                 Reply::Synced { gen, sent, merged } => {
@@ -166,7 +166,11 @@ impl NukeApp {
     pub(super) fn apply_synced(&mut self, sent: &[BoardItem], merged: Vec<BoardItem>) {
         self.items = board::merge(sent, &self.items, &merged);
         let dragged = match &mut self.drag {
-            Some(DragMode::Items { orig_snapshot, .. } | DragMode::Handle { orig_snapshot, .. }) => Some(orig_snapshot),
+            Some(
+                DragMode::Items { orig_snapshot, .. }
+                | DragMode::Handle { orig_snapshot, .. }
+                | DragMode::Node { orig_snapshot, .. },
+            ) => Some(orig_snapshot),
             _ => None,
         };
         let edited = self.inspector_undo.pending.as_mut().map(|p| &mut p.snapshot);

@@ -62,6 +62,8 @@ pub struct Transcript {
     /// True once older turns were dropped to stay within `MAX_TURNS`.
     pub truncated: bool,
     pub relays: Vec<Relay>,
+    /// How many were ever seen; `relays.len()` stops moving at the cap.
+    pub relayed: usize,
 }
 
 impl Transcript {
@@ -188,6 +190,7 @@ impl Transcript {
                         let field = |k: &str| it["input"][k].as_str().map(str::to_string);
                         if let (Some(to), Some(text)) = (field("to"), field("message")) {
                             self.relays.push(Relay { ts, to, text });
+                            self.relayed += 1;
                             let extra = self.relays.len().saturating_sub(MAX_TURNS);
                             self.relays.drain(0..extra);
                         }
@@ -293,6 +296,15 @@ impl Tail {
     }
 }
 
+/// The session's messages to other agents, if there are new ones since `sent` were seen.
+fn fresh_relays(tail: &mut Tail, sent: &mut usize) -> Option<Vec<Relay>> {
+    if !tail.poll() || tail.transcript.relayed == *sent {
+        return None;
+    }
+    *sent = tail.transcript.relayed;
+    Some(tail.transcript.relays.clone())
+}
+
 pub struct Snapshot {
     pub path: PathBuf,
     pub turns: Arc<Vec<Turn>>,
@@ -345,9 +357,8 @@ pub fn spawn_reader(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Recei
                 }
             }
             for (path, (tail, sent)) in &mut followed {
-                if tail.poll() && tail.transcript.relays.len() != *sent {
-                    *sent = tail.transcript.relays.len();
-                    out.push(Update::Relays(path.clone(), tail.transcript.relays.clone()));
+                if let Some(relays) = fresh_relays(tail, sent) {
+                    out.push(Update::Relays(path.clone(), relays));
                 }
             }
             for update in out {
@@ -456,6 +467,20 @@ mod tests {
         std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"content\":\"new\"}}\n").unwrap();
         assert!(tail.poll());
         assert_eq!(tail.transcript.turns.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn direct_messages_keep_coming_past_the_cap() {
+        let path = std::env::temp_dir().join(format!("nuke-relays-{}.jsonl", std::process::id()));
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"SendMessage","input":{"to":"docs","message":"m"}}]}}"#;
+        let mut f = File::create(&path).unwrap();
+        (0..MAX_TURNS).for_each(|_| writeln!(f, "{line}").unwrap());
+        let (mut tail, mut sent) = (Tail::new(&path), 0);
+        assert_eq!(fresh_relays(&mut tail, &mut sent).map(|r| r.len()), Some(MAX_TURNS));
+        assert_eq!(fresh_relays(&mut tail, &mut sent), None);
+        writeln!(f, "{line}").unwrap();
+        assert!(fresh_relays(&mut tail, &mut sent).is_some());
         let _ = std::fs::remove_file(&path);
     }
 }

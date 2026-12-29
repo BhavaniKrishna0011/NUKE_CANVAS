@@ -111,7 +111,7 @@ enum Selection {
 #[derive(Clone)]
 enum DragMode {
     Pan,
-    Node { id: String, start_world: Pos2, orig: Pos2 },
+    Node { id: String, start_world: Pos2, orig: Pos2, orig_snapshot: Vec<BoardItem> },
     Items { ids: Vec<String>, start_world: Pos2, orig_snapshot: Vec<BoardItem>, last_world: Pos2 },
     Marquee { start_world: Pos2, cur_world: Pos2 },
     Handle {
@@ -357,7 +357,8 @@ pub struct NukeApp {
 
     // Message box state per session pid.
     drafts: HashMap<i32, String>,
-    attached: HashMap<i32, Vec<String>>,
+    /// Copies, so an attachment stays when the board is switched.
+    attached: HashMap<i32, Vec<BoardItem>>,
     pending: Vec<chat_view::Pending>,
 
     // The room, and messages between agents (see `room_view`).
@@ -388,7 +389,11 @@ pub struct NukeApp {
     /// Where the person dragged things (see `layout`).
     layout: layout::Layout,
     /// What the last live launch has to say.
-    launch_rx: Option<Receiver<String>>,
+    launch_rx: Option<Receiver<Result<String, String>>>,
+    /// The first prompt of the launch in flight, put back if it fails.
+    launch_prompt: String,
+    /// A message that stays until closed.
+    sticky_toast: Option<String>,
 
     // Canvas camera
     pan: Vec2,
@@ -540,6 +545,8 @@ impl NukeApp {
             cards_tx,
             cards_rx,
             launch_rx: None,
+            launch_prompt: String::new(),
+            sticky_toast: None,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
             initialized_fit: false,
@@ -692,7 +699,9 @@ impl NukeApp {
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
-        self.clipboard_note_toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
+        let msg = msg.into();
+        let until = Instant::now() + toast_duration(&msg);
+        self.clipboard_note_toast = Some((msg, until));
     }
 
     fn push_undo_snapshot(&mut self, snapshot: Vec<BoardItem>) {
@@ -1579,7 +1588,7 @@ impl NukeApp {
             }
             let mut args = launch::claude_args(self.history_rc, "", "");
             args.extend(["--resume".to_string(), session_id.to_string()]);
-            self.start_live(ctx, dir.into(), args);
+            self.start_live(ctx, dir.into(), args, String::new());
             self.history_open = false;
             return;
         }
@@ -1698,19 +1707,20 @@ impl NukeApp {
             self.launcher.name.trim(),
             self.launcher.prompt.trim(),
         );
-        self.start_live(ctx, cwd, args);
-        self.launcher.prompt.clear();
+        let prompt = std::mem::take(&mut self.launcher.prompt);
+        self.start_live(ctx, cwd, args, prompt);
         self.launcher.open = false;
     }
 
-    fn start_live(&mut self, ctx: &egui::Context, cwd: std::path::PathBuf, args: Vec<String>) {
+    fn start_live(&mut self, ctx: &egui::Context, cwd: std::path::PathBuf, args: Vec<String>, prompt: String) {
+        self.launch_prompt = prompt;
         let (tx, rx) = mpsc::channel();
         self.launch_rx = Some(rx);
         let ctx = ctx.clone();
         thread::spawn(move || {
             let session = board::new_id("nuke");
             let said = launch::start(launch::SOCKET, &session, &cwd, &find_claude_bin(), &args);
-            let _ = tx.send(said.unwrap_or_else(|e| e));
+            let _ = tx.send(said);
             ctx.request_repaint();
         });
         self.toast("Starting a live session…");
@@ -1719,7 +1729,21 @@ impl NukeApp {
     fn poll_launch(&mut self) {
         if let Some(said) = self.launch_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.launch_rx = None;
-            self.toast(said);
+            let prompt = std::mem::take(&mut self.launch_prompt);
+            match said {
+                Ok(said) if said == launch::STARTED => self.toast(said),
+                Ok(said) => self.sticky_toast = Some(said),
+                Err(e) => {
+                    if !prompt.is_empty() {
+                        if self.launcher.prompt.is_empty() {
+                            self.launcher.prompt = prompt;
+                        }
+                        self.launcher.open = true;
+                        self.launcher.status = e.clone();
+                    }
+                    self.sticky_toast = Some(e);
+                }
+            }
             self.refresh();
         }
     }
@@ -2505,6 +2529,32 @@ impl NukeApp {
         }
     }
 
+    fn draw_sticky_toast(&mut self, ctx: &egui::Context) {
+        let Some(msg) = &self.sticky_toast else {
+            return;
+        };
+        let mut close = false;
+        egui::Area::new(egui::Id::new("sticky_toast"))
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -54.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(SURFACE_RAISED)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        // Selectable, so a command in it can be copied.
+                        ui.add(egui::Label::new(egui::RichText::new(msg).size(12.0).color(TEXT)).wrap().selectable(true));
+                        close = ui.button("Close").clicked();
+                    });
+            });
+        if close {
+            self.sticky_toast = None;
+        }
+    }
+
     fn draw_toast(&mut self, ctx: &egui::Context) {
         let Some((msg, until)) = &self.clipboard_note_toast else {
             return;
@@ -2763,6 +2813,7 @@ impl NukeApp {
                             id: nid,
                             start_world: wp,
                             orig,
+                            orig_snapshot: self.items.clone(),
                         });
                         return;
                     }
@@ -2802,7 +2853,7 @@ impl NukeApp {
                         self.pan += d;
                         ctx.set_cursor_icon(CursorIcon::Grabbing);
                     }
-                    DragMode::Node { id, start_world, orig } => {
+                    DragMode::Node { id, start_world, orig, .. } => {
                         let mut np = orig + (wp - start_world);
                         if self.snap_to_grid {
                             np.x = (np.x / 20.0).round() * 20.0;
@@ -2947,65 +2998,77 @@ impl NukeApp {
         if primary_released {
             self.align_guides.clear();
             if let Some(drag) = self.drag.take() {
-                match drag {
-                    DragMode::Items { orig_snapshot, start_world, last_world, .. } => {
-                        if start_world.distance(last_world) > 1.5 {
-                            self.push_undo_snapshot(orig_snapshot);
-                            self.save_board();
-                        }
-                    }
-                    DragMode::Marquee { start_world, cur_world } => {
-                        let mr = Rect::from_two_pos(start_world, cur_world);
-                        if mr.width() > 4.0 || mr.height() > 4.0 {
-                            self.selected_items.clear();
-                            let mut last = None;
-                            for it in &self.items {
-                                if mr.intersects(self.item_bbox(it)) {
-                                    self.selected_items.insert(it.id().to_string());
-                                    last = Some(it.id().to_string());
-                                }
-                            }
-                            self.selection = last.map(Selection::Item);
-                        }
-                    }
-                    DragMode::Handle { id, active, orig_snapshot, .. } => {
-                        if active {
-                            if let Some(it) = self.items.iter_mut().find(|it| it.id() == id) {
-                                it.normalize();
-                            }
-                            if self.items != orig_snapshot {
-                                self.push_undo_snapshot(orig_snapshot);
-                                self.save_board();
-                            }
-                        }
-                    }
-                    DragMode::DrawNew { id } => {
-                        let tiny = self.items.iter().find(|it| it.id() == id).is_some_and(|it| match it {
-                            BoardItem::Rect { x1, y1, x2, y2, .. } | BoardItem::Arrow { x1, y1, x2, y2, .. } => {
-                                (*x2 - *x1).hypot(*y2 - *y1) < 6.0
-                            }
-                            BoardItem::Pen { pts, .. } => pts.len() < 2,
-                            _ => false,
-                        });
-                        if tiny {
-                            self.items.retain(|it| it.id() != id);
-                            self.undo_stack.pop();
-                            self.selection = None;
-                        } else {
-                            if let Some(it) = self.items.iter_mut().find(|it| it.id() == id) {
-                                it.normalize();
-                            }
-                            self.save_board();
-                        }
-                    }
-                    DragMode::Erase { changed } => {
-                        if changed {
-                            self.save_board();
-                        }
-                    }
-                    _ => {}
+                self.release_drag(drag);
+            }
+        }
+    }
+
+    /// Finishes a drag: what it changed is saved and can be undone.
+    fn release_drag(&mut self, drag: DragMode) {
+        match drag {
+            DragMode::Items { orig_snapshot, start_world, last_world, .. } => {
+                if start_world.distance(last_world) > 1.5 {
+                    self.push_undo_snapshot(orig_snapshot);
+                    self.save_board();
                 }
             }
+            DragMode::Marquee { start_world, cur_world } => {
+                let mr = Rect::from_two_pos(start_world, cur_world);
+                if mr.width() > 4.0 || mr.height() > 4.0 {
+                    self.selected_items.clear();
+                    let mut last = None;
+                    for it in &self.items {
+                        if mr.intersects(self.item_bbox(it)) {
+                            self.selected_items.insert(it.id().to_string());
+                            last = Some(it.id().to_string());
+                        }
+                    }
+                    self.selection = last.map(Selection::Item);
+                }
+            }
+            DragMode::Handle { id, active, orig_snapshot, .. } => {
+                if active {
+                    if let Some(it) = self.items.iter_mut().find(|it| it.id() == id) {
+                        it.normalize();
+                    }
+                    if self.items != orig_snapshot {
+                        self.push_undo_snapshot(orig_snapshot);
+                        self.save_board();
+                    }
+                }
+            }
+            DragMode::DrawNew { id } => {
+                let tiny = self.items.iter().find(|it| it.id() == id).is_some_and(|it| match it {
+                    BoardItem::Rect { x1, y1, x2, y2, .. } | BoardItem::Arrow { x1, y1, x2, y2, .. } => {
+                        (*x2 - *x1).hypot(*y2 - *y1) < 6.0
+                    }
+                    BoardItem::Pen { pts, .. } => pts.len() < 2,
+                    _ => false,
+                });
+                if tiny {
+                    self.items.retain(|it| it.id() != id);
+                    self.undo_stack.pop();
+                    self.selection = None;
+                } else {
+                    if let Some(it) = self.items.iter_mut().find(|it| it.id() == id) {
+                        it.normalize();
+                    }
+                    self.save_board();
+                }
+            }
+            DragMode::Erase { changed } => {
+                if changed {
+                    self.save_board();
+                }
+            }
+            DragMode::Node { orig_snapshot, .. } => {
+                // Notes and rectangles pinned to the node moved with it.
+                if self.items != orig_snapshot {
+                    self.push_undo_snapshot(orig_snapshot);
+                    self.save_board();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3690,9 +3753,15 @@ impl eframe::App for NukeApp {
         }
         self.draw_inspector(ctx);
         self.draw_toast(ctx);
+        self.draw_sticky_toast(ctx);
         self.draw_claude_launcher(ctx);
         self.draw_claude_history(ctx);
     }
+}
+
+/// Long enough to read: two seconds at least, ten at most.
+fn toast_duration(msg: &str) -> Duration {
+    Duration::from_secs_f32((msg.chars().count() as f32 / 10.0).clamp(2.0, 10.0))
 }
 
 const TAG_CHARS: usize = 28;
@@ -4648,6 +4717,8 @@ mod tests {
             cards_tx: mpsc::channel().0,
             cards_rx: mpsc::channel().1,
             launch_rx: None,
+            launch_prompt: String::new(),
+            sticky_toast: None,
             chat_truncated: false,
             pan: Vec2::new(80.0, 80.0),
             zoom: 1.0,
@@ -4867,5 +4938,37 @@ mod tests {
             row_h > 20.0,
             "Expected wrapped multi-line kv_row height > 20.0, got {row_h}"
         );
+    }
+
+    #[test]
+    fn dragging_a_node_saves_its_pinned_notes_and_can_be_undone() {
+        let note = BoardItem::Note {
+            id: "n".into(), x: 0.0, y: 0.0, w: 220.0, text: "t".into(), color: "#9aa0a6".into(),
+            font_size: 13.0, pinned_node: Some("claude-1".into()), author: None, to: None,
+        };
+        let mut app = test_app(mpsc::channel().0, mpsc::channel().1);
+        app.items = vec![note.clone()];
+        app.base_items = app.items.clone();
+        let before = app.items.clone();
+        app.items[0].translate(30.0, 0.0);
+        app.release_drag(DragMode::Node { id: "claude-1".into(), start_world: Pos2::ZERO, orig: Pos2::ZERO, orig_snapshot: before });
+        assert!(app.board_busy, "a save was queued");
+        app.undo();
+        assert_eq!(app.items, [note]);
+    }
+
+    #[test]
+    fn toasts_stay_long_enough_to_read_and_a_failed_launch_keeps_the_prompt() {
+        assert_eq!(toast_duration("Undo"), Duration::from_secs(2));
+        assert!(toast_duration("Not sent: the session is no longer listening.") >= Duration::from_secs(4));
+        let mut app = test_app(mpsc::channel().0, mpsc::channel().1);
+        let (tx, rx) = mpsc::channel();
+        app.launch_rx = Some(rx);
+        app.launch_prompt = "do the thing".into();
+        tx.send(Err("tmux did not start".to_string())).unwrap();
+        app.poll_launch();
+        assert_eq!(app.launcher.prompt, "do the thing");
+        assert!(app.launcher.open);
+        assert!(app.sticky_toast.as_deref() == Some("tmux did not start"));
     }
 }

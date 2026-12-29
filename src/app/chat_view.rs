@@ -10,6 +10,7 @@ use crate::chat::{self, Tool, Turn};
 use crate::proc_scan::{AgentStatus, ClaudeInfo};
 use crate::theme::{self, ACCENT, BG_CHAT, BORDER, SEPARATOR, SURFACE, TEXT, TEXT_2, TEXT_3, WAIT, LINK};
 use chrono::{Local, TimeZone};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Align2, FontId, Key, Layout, Margin, Modifiers, Rect, Rounding, Sense, Stroke, Ui, Vec2};
@@ -35,6 +36,32 @@ pub fn split_attachments(text: &str) -> (Vec<&str>, String) {
     let attached = text.lines().filter_map(|l| l.strip_prefix(ATTACH)).collect();
     let body = text.lines().filter(|l| !l.starts_with(ATTACH)).collect::<Vec<_>>().join("\n");
     (attached, body.trim().to_string())
+}
+
+/// The message to send, or `None` if there is nothing in it.
+fn compose(draft: &str, attached: &[BoardItem]) -> Option<String> {
+    let mut text = draft.trim().to_string();
+    for item in attached {
+        if let Some(path) = item.resolved_image_path() {
+            text.push('\n');
+            text.push_str(ATTACH);
+            text.push_str(&path.to_string_lossy());
+            text.push_str(" (item ");
+            text.push_str(item.id());
+            text.push(')');
+        }
+    }
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Puts an undelivered message back, ahead of anything typed since.
+pub(super) fn restore_draft(drafts: &mut HashMap<i32, String>, pid: i32, text: String) {
+    let draft = drafts.entry(pid).or_default();
+    *draft = match draft.is_empty() {
+        true => text,
+        false => [&text, "\n", draft.as_str()].concat(),
+    };
 }
 
 /// Whether the message box can send, and what it says when it cannot.
@@ -528,7 +555,7 @@ impl NukeApp {
         }
         if let Some(i) = retry {
             let p = self.pending.remove(i);
-            self.drafts.insert(p.pid, p.text);
+            restore_draft(&mut self.drafts, p.pid, p.text);
         }
     }
 
@@ -705,18 +732,17 @@ impl NukeApp {
         let id = egui::Id::new(("message", c.pid));
         let mut draft = self.drafts.remove(&c.pid).unwrap_or_default();
         let attached = self.attached.entry(c.pid).or_default().clone();
-        for item_id in &attached {
-            let Some(item) = self.items.iter().find(|i| i.id() == item_id).cloned() else { continue };
-            let BoardItem::Image { filename, .. } = &item else { continue };
+        for item in &attached {
+            let BoardItem::Image { filename, .. } = item else { continue };
             let chip = egui::RichText::new([filename.as_str(), "  ×"].concat()).size(12.0);
-            let thumb = self.ensure_image_texture(ui.ctx(), &item);
+            let thumb = self.ensure_image_texture(ui.ctx(), item);
             ui.horizontal(|ui| {
                 if let Some(tex) = thumb {
                     let size = tex.size_vec2() * (48.0 / tex.size_vec2().max_elem()).min(1.0);
                     ui.add(egui::Image::new((tex.id(), size)).rounding(Rounding::same(8.0)));
                 }
                 if ui.button(chip).on_hover_text("Remove attachment").clicked() {
-                    self.attached.entry(c.pid).or_default().retain(|i| i != item_id);
+                    self.attached.entry(c.pid).or_default().retain(|i| i.id() != item.id());
                 }
             });
         }
@@ -758,21 +784,8 @@ impl NukeApp {
                 ui.label(egui::RichText::new("Arrives while it works").size(12.0).color(TEXT_3));
             });
         });
-        let attached = self.attached.get(&c.pid).cloned().unwrap_or_default();
-        if send && (!draft.trim().is_empty() || !attached.is_empty()) {
-            let mut text = draft.trim().to_string();
-            for item_id in attached {
-                let path = self.items.iter().find(|i| i.id() == item_id).and_then(BoardItem::resolved_image_path);
-                if let Some(path) = path {
-                    text.push('\n');
-                    text.push_str(ATTACH);
-                    text.push_str(&path.to_string_lossy());
-                    text.push_str(" (item ");
-                    text.push_str(&item_id);
-                    text.push(')');
-                }
-            }
-            let text = text.trim().to_string();
+        let attached = self.attached.get(&c.pid).map_or(&[][..], Vec::as_slice);
+        if let Some(text) = send.then(|| compose(&draft, attached)).flatten() {
             let _ = self.board_tx.send(board_io::Command::Send { pid: c.pid as u32, text: text.clone() });
             self.pending.push(Pending { pid: c.pid, text, sent: Instant::now() });
             self.attached.remove(&c.pid);
@@ -784,7 +797,9 @@ impl NukeApp {
 
     fn attach_clipboard_image(&mut self, pid: i32) {
         if let Some(id) = self.paste_image_from_clipboard(self.last_canvas_rect) {
-            self.attached.entry(pid).or_default().push(id);
+            if let Some(item) = self.items.iter().find(|i| i.id() == id).cloned() {
+                self.attached.entry(pid).or_default().push(item);
+            }
             // Pasting into a message should not open the board's inspector.
             self.selection = None;
         }
@@ -792,14 +807,8 @@ impl NukeApp {
 
     /// `+`: attach an image that is on the board, or the one on the clipboard.
     fn attach_menu(&mut self, ui: &mut Ui, pid: i32) {
-        let images: Vec<(String, String)> = self
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                BoardItem::Image { id, filename, .. } => Some((id.clone(), filename.clone())),
-                _ => None,
-            })
-            .collect();
+        let images: Vec<BoardItem> =
+            self.items.iter().filter(|i| matches!(i, BoardItem::Image { .. })).cloned().collect();
         let resp = ui.menu_button(egui::RichText::new("+").size(18.0).color(TEXT_2), |ui| {
             ui.set_min_width(220.0);
             if ui.button("Paste image from clipboard").clicked() {
@@ -810,11 +819,12 @@ impl NukeApp {
             if images.is_empty() {
                 ui.label(egui::RichText::new("No images on this board").color(TEXT_3));
             }
-            for (id, name) in images.iter().rev().take(12) {
-                if ui.button(name).clicked() {
+            for item in images.iter().rev().take(12) {
+                let BoardItem::Image { filename, .. } = item else { continue };
+                if ui.button(filename).clicked() {
                     let list = self.attached.entry(pid).or_default();
-                    if !list.contains(id) {
-                        list.push(id.clone());
+                    if !list.iter().any(|i| i.id() == item.id()) {
+                        list.push(item.clone());
                     }
                     ui.close_menu();
                 }
@@ -893,5 +903,26 @@ mod tests {
                 Block::Prose(vec!["d"]),
             ]
         );
+    }
+
+    #[test]
+    fn attachments_survive_a_board_switch_and_blank_messages_are_not_sent() {
+        let image = BoardItem::Image {
+            id: "img-1".into(), url: "/hub/images/a.png".into(), filename: "a.png".into(),
+            x: 0.0, y: 0.0, w: 1.0, h: 1.0, author: None, used_by: Vec::new(),
+        };
+        let text = compose("", std::slice::from_ref(&image)).unwrap();
+        assert!(text.starts_with(ATTACH) && text.ends_with("a.png (item img-1)"), "{text}");
+        assert_eq!(compose("  ", &[]), None);
+        assert_eq!(compose(" hi ", &[]).as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn a_returned_message_keeps_what_was_typed_since() {
+        let mut drafts = std::collections::HashMap::from([(1, "new words".to_string())]);
+        restore_draft(&mut drafts, 1, "lost one".into());
+        restore_draft(&mut drafts, 2, "only".into());
+        assert_eq!(drafts[&1], "lost one\nnew words");
+        assert_eq!(drafts[&2], "only");
     }
 }

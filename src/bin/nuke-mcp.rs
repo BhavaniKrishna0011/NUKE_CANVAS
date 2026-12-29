@@ -210,6 +210,7 @@ impl ShowArg {
         Ok(Card {
             from,
             pid: Some(std::os::unix::process::parent_id()),
+            slot: None,
             key: self.key,
             title: self.title,
             updated: chrono::Local::now().timestamp(),
@@ -378,7 +379,8 @@ impl Hub {
 
     #[tool(description = "Remove a card you showed.")]
     fn dismiss(&self, Parameters(a): Parameters<KeyArg>) -> CallToolResult {
-        if cards::remove_in(&board::hub_dir(), &cards::id_of(&(self.who)(), &a.key)) {
+        let claude = std::os::unix::process::parent_id();
+        if cards::remove_mine_in(&board::hub_dir(), &(self.who)(), &a.key, claude) {
             text("Removed.")
         } else {
             fail("You have no card with that key.")

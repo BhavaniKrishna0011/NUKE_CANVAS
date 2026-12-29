@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 /// NUKE's own tmux server, apart from the person's sessions.
 pub const SOCKET: &str = "nuke";
 const CHANNEL: &str = "server:nuke";
+/// What `start` says when all went well.
+pub const STARTED: &str = "Live session started.";
 const DIALOG_WAIT: Duration = Duration::from_secs(30);
 
 pub fn claude_args(remote_control: bool, name: &str, prompt: &str) -> Vec<String> {
@@ -72,7 +74,7 @@ pub fn start(socket: &str, session: &str, cwd: &Path, program: &Path, args: &[St
         };
         if is_channel_warning(&screen) {
             output(tmux(socket).args(["send-keys", "-t", session, "Enter"]));
-            return Ok("Live session started.".into());
+            return Ok(STARTED.into());
         }
     }
     Ok(["Started, but it is asking something. Run: tmux -L ", socket, " attach -t ", session].concat())
