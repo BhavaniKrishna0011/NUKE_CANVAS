@@ -5,9 +5,11 @@ use super::{DragMode, NukeApp};
 use crate::board::{self, BoardItem};
 use nuke_desktop::inbox;
 use nuke_desktop::room::{self, Kind, Record};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub enum Command {
     Sync { gen: u64, name: String, base: Vec<BoardItem>, mine: Vec<BoardItem> },
@@ -26,7 +28,30 @@ pub enum Reply {
     Failed(String),
 }
 
-pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Reply>) {
+/// The oldest generation whose save may still be written. Held while writing.
+pub type Gate = Arc<Mutex<u64>>;
+
+/// Writes a queued save, unless the board was flushed since it was queued.
+pub(super) fn sync_if_current(
+    gate: &Gate,
+    dir: &Path,
+    gen: u64,
+    name: &str,
+    base: &[BoardItem],
+    mine: &[BoardItem],
+) -> Option<Option<Vec<BoardItem>>> {
+    let live = gate.lock().unwrap_or_else(|e| e.into_inner());
+    (gen >= *live).then(|| board::sync_board_in(dir, name, base, mine))
+}
+
+/// Whether the room file differs from what was last read. The first look always does.
+fn is_news(seen: &mut Option<Option<SystemTime>>, now: Option<SystemTime>) -> bool {
+    let news = *seen != Some(now);
+    *seen = Some(now);
+    news
+}
+
+pub fn spawn(gate: Gate, wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Reply>) {
     let (tx, rx) = mpsc::channel::<Command>();
     let (out_tx, out_rx) = mpsc::channel::<Reply>();
     thread::spawn(move || {
@@ -36,8 +61,7 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Rep
         let mut room_seen = None;
         loop {
             let room_now = std::fs::metadata(room::file_in(&dir)).and_then(|m| m.modified()).ok();
-            if room_now != room_seen {
-                room_seen = room_now;
+            if is_news(&mut room_seen, room_now) {
                 if out_tx.send(Reply::Room(room::read_in(&dir, None))).is_err() {
                     return;
                 }
@@ -63,7 +87,7 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Rep
                     continue;
                 }
                 Ok(Command::Sync { gen, name, base, mine }) => {
-                    let merged = board::sync_board_in(&dir, &name, &base, &mine);
+                    let Some(merged) = sync_if_current(&gate, &dir, gen, &name, &base, &mine) else { continue };
                     seen = board::modified_in(&dir, &name);
                     watched = name;
                     Reply::Synced { gen, sent: mine, merged }
@@ -95,6 +119,7 @@ impl NukeApp {
             return;
         }
         self.board_busy = true;
+        self.board_sent = Some(self.items.clone());
         let _ = self.board_tx.send(Command::Sync {
             gen: self.board_gen,
             name: self.active_board.clone(),
@@ -105,11 +130,26 @@ impl NukeApp {
 
     /// Saves on this thread, before leaving a board or quitting.
     pub(super) fn flush_board(&mut self) {
+        self.flush_board_in(&board::hub_dir());
+    }
+
+    pub(super) fn flush_board_in(&mut self, dir: &Path) {
+        let gate = self.board_gate.clone();
+        let mut live = gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.board_gen += 1;
+        *live = self.board_gen;
+        (self.board_busy, self.board_again) = (false, false);
+        // The save in flight may or may not have been written: write it first, so that
+        // what changed since (an undo, say) is compared against it.
+        if let Some(sent) = self.board_sent.take() {
+            if board::sync_board_in(dir, &self.active_board, &self.base_items, &sent).is_some() {
+                self.base_items = sent;
+            }
+        }
         if self.items == self.base_items {
             return;
         }
-        let dir = board::hub_dir();
-        if let Some(merged) = board::sync_board_in(&dir, &self.active_board, &self.base_items, &self.items) {
+        if let Some(merged) = board::sync_board_in(dir, &self.active_board, &self.base_items, &self.items) {
             self.items = merged.clone();
             self.base_items = merged;
         }
@@ -122,6 +162,7 @@ impl NukeApp {
         self.board_gen += 1;
         self.board_busy = false;
         self.board_again = false;
+        self.board_sent = None;
         let _ = self.board_tx.send(Command::Watch(self.active_board.clone()));
     }
 
@@ -149,6 +190,7 @@ impl NukeApp {
                         continue;
                     }
                     self.board_busy = false;
+                    self.board_sent = None;
                     if let Some(merged) = merged {
                         self.apply_synced(&sent, merged);
                     }
@@ -179,5 +221,18 @@ impl NukeApp {
             *snapshot = board::merge(sent, snapshot, &merged);
         }
         self.base_items = merged;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_room_created_after_start_still_counts_as_unread() {
+        let mut seen = None;
+        assert!(is_news(&mut seen, None), "the empty room is read first");
+        assert!(!is_news(&mut seen, None));
+        assert!(is_news(&mut seen, Some(std::time::UNIX_EPOCH)));
     }
 }

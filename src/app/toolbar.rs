@@ -161,7 +161,7 @@ impl NukeApp {
         if ui.button("History").on_hover_text("Resume old Claude conversations in Kitty").clicked() {
             self.history_open = !self.history_open;
             if self.history_open {
-                self.history_items = list_saved_claude_sessions(50);
+                self.load_history();
             }
             close(ui);
         }

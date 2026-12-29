@@ -523,6 +523,18 @@ fn delete_board_in(base: &Path, name: &str) -> Result<(), String> {
     fs::rename(&src, &dst).map_err(|e| e.to_string())
 }
 
+/// Creates an empty image file under a name nothing else has, and returns the name.
+fn claim_image_in(dir: &Path, ts: &str, mut suffix: u32, ext: &str) -> Result<String, String> {
+    loop {
+        let name = format!("img-{ts}-{suffix:04x}.{ext}");
+        match fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name)) {
+            Ok(_) => return Ok(name),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => suffix += 1,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 pub fn save_rgba_image(width: usize, height: usize, rgba: &[u8]) -> Result<(String, String), String> {
     ensure_hub();
     let ts = Local::now().format("%Y%m%d-%H%M%S");
@@ -531,7 +543,7 @@ pub fn save_rgba_image(width: usize, height: usize, rgba: &[u8]) -> Result<(Stri
         .map(|d| d.subsec_micros())
         .unwrap_or(0))
         % 0xFFFF;
-    let fname = format!("img-{ts}-{suffix:04x}.png");
+    let fname = claim_image_in(&images_dir(), &ts.to_string(), suffix, "png")?;
     let out = images_dir().join(&fname);
     let img = image::RgbaImage::from_raw(width as u32, height as u32, rgba.to_vec())
         .ok_or_else(|| "Invalid RGBA buffer".to_string())?;
@@ -556,7 +568,7 @@ pub fn copy_image_to_hub(src: &Path) -> Result<(String, String, u32, u32), Strin
         .map(|d| d.subsec_micros())
         .unwrap_or(0))
         % 0xFFFF;
-    let fname = format!("img-{ts}-{suffix:04x}.{ext}");
+    let fname = claim_image_in(&images_dir(), &ts.to_string(), suffix, &ext)?;
     let out = images_dir().join(&fname);
     fs::copy(src, &out).map_err(|e| e.to_string())?;
     Ok((fname.clone(), format!("/hub/images/{fname}"), w, h))
@@ -815,5 +827,16 @@ mod tests {
         delete_board_in(&hub.0, "Scratch").unwrap();
         assert!(sync_board_in(&hub.0, "Scratch", &items, &items).is_none());
         assert!(!board_path_for_in(&hub.0, "Scratch").exists());
+    }
+
+    #[test]
+    fn two_images_in_one_instant_get_two_files() {
+        let dir = std::env::temp_dir().join(new_id("nuke-names"));
+        fs::create_dir_all(&dir).unwrap();
+        let a = claim_image_in(&dir, "20260101-000000", 0xfffe, "png").unwrap();
+        let b = claim_image_in(&dir, "20260101-000000", 0xfffe, "png").unwrap();
+        assert_ne!(a, b);
+        assert!(dir.join(a).exists() && dir.join(b).exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }

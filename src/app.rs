@@ -352,6 +352,10 @@ pub struct NukeApp {
     board_tx: Sender<board_io::Command>,
     board_rx: Receiver<board_io::Reply>,
     board_gen: u64,
+    /// Saves older than this generation are dropped by the worker.
+    board_gate: board_io::Gate,
+    /// What the save in flight holds.
+    board_sent: Option<Vec<BoardItem>>,
     board_busy: bool,
     board_again: bool,
 
@@ -412,7 +416,7 @@ pub struct NukeApp {
     items: Vec<BoardItem>,
     undo_stack: Vec<Vec<BoardItem>>,
     redo_stack: Vec<Vec<BoardItem>>,
-    textures: HashMap<String, TextureHandle>,
+    textures: HashMap<String, Picture>,
     snap_to_grid: bool,
     item_clipboard: Vec<BoardItem>,
     clipboard_marker: Option<String>,
@@ -429,6 +433,10 @@ pub struct NukeApp {
     history_search: String,
     history_rc: bool,
     history_items: Vec<SavedClaudeSession>,
+    history_rx: Option<Receiver<Vec<SavedClaudeSession>>>,
+    /// Words from worker threads, shown as toasts.
+    notices: (mpsc::Sender<String>, Receiver<String>),
+    egui_ctx: egui::Context,
 
     // Interaction
     selection: Option<Selection>,
@@ -477,7 +485,8 @@ impl NukeApp {
         });
 
         let ctx_board = cc.egui_ctx.clone();
-        let (board_tx, board_rx) = board_io::spawn(move || ctx_board.request_repaint());
+        let board_gate = board_io::Gate::default();
+        let (board_tx, board_rx) = board_io::spawn(board_gate.clone(), move || ctx_board.request_repaint());
         let _ = board_tx.send(board_io::Command::Watch("Main".to_string()));
         let ctx_cards = cc.egui_ctx.clone();
         let (cards_tx, cards_rx) = cards_view::spawn(move || ctx_cards.request_repaint());
@@ -520,6 +529,8 @@ impl NukeApp {
             board_tx,
             board_rx,
             board_gen: 0,
+            board_gate,
+            board_sent: None,
             board_busy: false,
             board_again: false,
             drafts: HashMap::new(),
@@ -581,6 +592,9 @@ impl NukeApp {
             history_search: String::new(),
             history_rc: true,
             history_items: Vec::new(),
+            history_rx: None,
+            notices: mpsc::channel(),
+            egui_ctx: cc.egui_ctx.clone(),
             selection: None,
             selected_items: HashSet::new(),
             drag: None,
@@ -1265,19 +1279,38 @@ impl NukeApp {
         }
     }
 
+    /// The image's texture once it has been decoded, off the UI thread.
     fn ensure_image_texture(&mut self, ctx: &egui::Context, item: &BoardItem) -> Option<TextureHandle> {
-        let id = item.id().to_string();
-        if let Some(tex) = self.textures.get(&id) {
-            return Some(tex.clone());
+        let id = item.id();
+        if !self.textures.contains_key(id) {
+            let path = item.resolved_image_path()?;
+            let (tx, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let image = image::open(&path).ok().map(|img| {
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+                });
+                let _ = tx.send(image);
+                ctx.request_repaint();
+            });
+            self.textures.insert(id.to_string(), Picture::Loading(rx));
         }
-        let path = item.resolved_image_path()?;
-        let dyn_img = image::open(&path).ok()?;
-        let rgba = dyn_img.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-        let tex = ctx.load_texture(format!("hub-img-{id}"), color_img, TextureOptions::LINEAR);
-        self.textures.insert(id, tex.clone());
-        Some(tex)
+        let picture = self.textures.get_mut(id)?;
+        if let Picture::Loading(rx) = picture {
+            *picture = match rx.try_recv() {
+                Ok(Some(image)) => {
+                    Picture::Ready(ctx.load_texture(format!("hub-img-{id}"), image, TextureOptions::LINEAR))
+                }
+                Err(mpsc::TryRecvError::Empty) => return None,
+                _ => Picture::Missing,
+            };
+        }
+        match picture {
+            Picture::Ready(texture) => Some(texture.clone()),
+            _ => None,
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
@@ -1506,67 +1539,20 @@ impl NukeApp {
         }
     }
 
+    /// Focuses or opens the process's terminal. `tmux` and `hyprctl` are waited on, so
+    /// this runs off the UI thread and reports back as a toast.
     fn open_in_kitty(&mut self, pid: i32, cwd: &str, is_claude: bool) {
-        // A live session is in NUKE's tmux: the window to look for belongs to its client.
-        let tmux = launch::session_of(launch::SOCKET, pid);
-        let window_pid = match &tmux {
-            Some((_, client)) => *client,
-            None => Some(pid),
-        };
-        // 1. If this process already lives inside a Kitty window in Hyprland, focus it directly
-        if let Some(addr) = window_pid.and_then(find_kitty_window_for_pid) {
-            let lua_arg = format!("hl.dsp.focus({{window=\"address:{addr}\"}})");
-            let lua_ok = Command::new("hyprctl")
-                .args(["dispatch", &lua_arg])
-                .stdin(std::process::Stdio::null())
-                .output()
-                .is_ok_and(|o| is_hyprctl_ok(o.status.success(), &o.stdout));
-            let legacy_ok = lua_ok
-                || Command::new("hyprctl")
-                    .args(["dispatch", "focuswindow", &format!("address:{addr}")])
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .is_ok_and(|o| is_hyprctl_ok(o.status.success(), &o.stdout));
-            if legacy_ok {
-                self.toast("Focused Kitty window");
-                return;
-            }
-        }
-
-        // 2. Otherwise open a new Kitty window in its CWD (attaching directly to headless Claude jobId)
-        let dir = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
-            cwd
-        } else {
-            "/home/devils/NUKE"
-        };
-        let mut cmd = Command::new("kitty");
-        cmd.args(["--directory", dir]);
-        if let Some((session, _)) = &tmux {
-            cmd.args(["-e", "tmux", "-L", launch::SOCKET, "attach", "-t", session]);
-        } else if is_claude {
-            let claude_bin = find_claude_bin();
-            let job_id = self
-                .state
-                .claudes
-                .iter()
-                .find(|c| c.pid == pid && !c.job_id.is_empty())
-                .map(|c| c.job_id.clone());
-            if let Some(jid) = job_id {
-                cmd.args(["-e", claude_bin.to_string_lossy().as_ref(), "attach", &jid]);
-            } else {
-                cmd.args(["-e", claude_bin.to_string_lossy().as_ref(), "agents"]);
-            }
-        }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        match cmd.spawn() {
-            Ok(mut child) => {
-                thread::spawn(move || { let _ = child.wait(); });
-                self.toast("Opened in Kitty");
-            }
-            Err(e) => self.toast(format!("Kitty error: {e}")),
-        }
+        let job_id = self
+            .state
+            .claudes
+            .iter()
+            .find(|c| c.pid == pid && !c.job_id.is_empty())
+            .map(|c| c.job_id.clone());
+        let (cwd, tx, ctx) = (cwd.to_string(), self.notices.0.clone(), self.egui_ctx.clone());
+        thread::spawn(move || {
+            let _ = tx.send(show_in_terminal(pid, &cwd, is_claude, job_id));
+            ctx.request_repaint();
+        });
     }
 
     fn resume_claude_session(&mut self, ctx: &egui::Context, cwd: &str, session_id: &str) {
@@ -1605,14 +1591,29 @@ impl NukeApp {
         match cmd.spawn() {
             Ok(mut child) => {
                 thread::spawn(move || { let _ = child.wait(); });
-                self.toast(format!("Resuming {}", &session_id[..session_id.len().min(8)]));
+                self.toast(format!("Resuming {}", session_id.chars().take(8).collect::<String>()));
                 self.history_open = false;
             }
             Err(e) => self.toast(format!("Kitty error: {e}")),
         }
     }
 
+    /// Reading the transcripts takes a moment, so it happens on its own thread.
+    fn load_history(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.history_rx = Some(rx);
+        let ctx = self.egui_ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(list_saved_claude_sessions(50));
+            ctx.request_repaint();
+        });
+    }
+
     fn draw_claude_history(&mut self, ctx: &egui::Context) {
+        if let Some(items) = self.history_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.history_items = items;
+            self.history_rx = None;
+        }
         if !self.history_open {
             return;
         }
@@ -1640,6 +1641,9 @@ impl NukeApp {
                 ui.add_space(4.0);
 
                 let q = self.history_search.trim().to_lowercase();
+                if self.history_rx.is_some() && self.history_items.is_empty() {
+                    ui.label(egui::RichText::new("Loading…").size(12.0).color(TEXT_2));
+                }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for s in &self.history_items {
                         if !q.is_empty()
@@ -1685,7 +1689,7 @@ impl NukeApp {
 
         self.history_open = open;
         if do_refresh {
-            self.history_items = list_saved_claude_sessions(50);
+            self.load_history();
         }
         if let Some((cwd, sid)) = to_resume {
             self.resume_claude_session(ctx, &cwd, &sid);
@@ -3717,6 +3721,9 @@ impl eframe::App for NukeApp {
             self.layout.flush();
         }
         self.poll_launch();
+        while let Ok(said) = self.notices.1.try_recv() {
+            self.toast(said);
+        }
         self.sync_chat();
         let focused = ctx.input(|i| i.focused);
         if self.refresh_secs > 0 && self.last_refresh.elapsed() >= Duration::from_secs(self.refresh_secs) {
@@ -3762,6 +3769,70 @@ impl eframe::App for NukeApp {
 /// Long enough to read: two seconds at least, ten at most.
 fn toast_duration(msg: &str) -> Duration {
     Duration::from_secs_f32((msg.chars().count() as f32 / 10.0).clamp(2.0, 10.0))
+}
+
+/// A board image: being decoded, ready, or unreadable (and not tried again).
+enum Picture {
+    Loading(Receiver<Option<ColorImage>>),
+    Ready(TextureHandle),
+    Missing,
+}
+
+/// Returns what to tell the person.
+fn show_in_terminal(pid: i32, cwd: &str, is_claude: bool, job_id: Option<String>) -> String {
+    // A live session is in NUKE's tmux: the window to look for belongs to its client.
+    let tmux = launch::session_of(launch::SOCKET, pid);
+    let window_pid = match &tmux {
+        Some((_, client)) => *client,
+        None => Some(pid),
+    };
+    // 1. If this process already lives inside a Kitty window in Hyprland, focus it directly
+    if let Some(addr) = window_pid.and_then(find_kitty_window_for_pid) {
+        let lua_arg = format!("hl.dsp.focus({{window=\"address:{addr}\"}})");
+        let lua_ok = Command::new("hyprctl")
+            .args(["dispatch", &lua_arg])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| is_hyprctl_ok(o.status.success(), &o.stdout));
+        let legacy_ok = lua_ok
+            || Command::new("hyprctl")
+                .args(["dispatch", "focuswindow", &format!("address:{addr}")])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|o| is_hyprctl_ok(o.status.success(), &o.stdout));
+        if legacy_ok {
+            return "Focused Kitty window".to_string();
+        }
+    }
+
+    // 2. Otherwise open a new Kitty window in its CWD (attaching directly to headless Claude jobId)
+    let dir = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
+        cwd
+    } else {
+        "/home/devils/NUKE"
+    };
+    let mut cmd = Command::new("kitty");
+    cmd.args(["--directory", dir]);
+    if let Some((session, _)) = &tmux {
+        cmd.args(["-e", "tmux", "-L", launch::SOCKET, "attach", "-t", session]);
+    } else if is_claude {
+        let claude_bin = find_claude_bin();
+        if let Some(jid) = job_id {
+            cmd.args(["-e", claude_bin.to_string_lossy().as_ref(), "attach", &jid]);
+        } else {
+            cmd.args(["-e", claude_bin.to_string_lossy().as_ref(), "agents"]);
+        }
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            thread::spawn(move || { let _ = child.wait(); });
+            "Opened in Kitty".to_string()
+        }
+        Err(e) => format!("Kitty error: {e}"),
+    }
 }
 
 const TAG_CHARS: usize = 28;
@@ -4230,7 +4301,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 fn parse_hex(s: &str) -> Color32 {
     let h = s.trim_start_matches('#');
-    if h.len() == 6 {
+    if h.len() == 6 && h.is_ascii() {
         let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(0x9a);
         let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(0xa0);
         let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(0xa6);
@@ -4692,6 +4763,8 @@ mod tests {
             board_tx: mpsc::channel().0,
             board_rx: mpsc::channel().1,
             board_gen: 0,
+            board_gate: Default::default(),
+            board_sent: None,
             board_busy: false,
             board_again: false,
             drafts: HashMap::new(),
@@ -4754,6 +4827,9 @@ mod tests {
             history_search: String::new(),
             history_rc: true,
             history_items: Vec::new(),
+            history_rx: None,
+            notices: mpsc::channel(),
+            egui_ctx: Default::default(),
             selection: None,
             selected_items: HashSet::new(),
             drag: None,
@@ -4970,5 +5046,54 @@ mod tests {
         assert_eq!(app.launcher.prompt, "do the thing");
         assert!(app.launcher.open);
         assert!(app.sticky_toast.as_deref() == Some("tmux did not start"));
+    }
+
+    #[test]
+    fn a_save_still_in_flight_cannot_undo_what_was_done_before_leaving() {
+        let note = |id: &str| BoardItem::Note {
+            id: id.into(), x: 0.0, y: 0.0, w: 220.0, text: id.into(), color: "#9aa0a6".into(),
+            font_size: 13.0, pinned_node: None, author: None, to: None,
+        };
+        let (before, sent) = (vec![note("a")], vec![note("a"), note("b")]);
+        // Whether or not the worker had written it yet.
+        for written in [false, true] {
+            let dir = std::env::temp_dir().join(board::new_id("nuke-flush"));
+            let on_disk = if written { &sent } else { &before };
+            board::sync_board_in(&dir, "Main", &[], on_disk).unwrap();
+            let mut app = test_app(mpsc::channel().0, mpsc::channel().1);
+            app.items = before.clone();
+            app.base_items = before.clone();
+            (app.board_busy, app.board_sent) = (true, Some(sent.clone()));
+            app.flush_board_in(&dir);
+            // The queued save arrives late and is dropped.
+            assert_eq!(board_io::sync_if_current(&app.board_gate, &dir, 0, "Main", &before, &sent), None);
+            assert_eq!(board::sync_board_in(&dir, "Main", &[], &[]).unwrap(), before, "written: {written}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_missing_image_is_tried_once_off_the_ui_thread() {
+        let image = BoardItem::Image {
+            id: "gone".into(), url: String::new(), filename: "no-such-file.png".into(),
+            x: 0.0, y: 0.0, w: 1.0, h: 1.0, author: None, used_by: Vec::new(),
+        };
+        let ctx = egui::Context::default();
+        let mut app = test_app(mpsc::channel().0, mpsc::channel().1);
+        for _ in 0..500 {
+            assert!(app.ensure_image_texture(&ctx, &image).is_none());
+            if matches!(app.textures["gone"], Picture::Missing) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.ensure_image_texture(&ctx, &image).is_none());
+        assert!(matches!(app.textures["gone"], Picture::Missing));
+    }
+
+    #[test]
+    fn a_color_that_is_not_hex_does_not_crash() {
+        assert_eq!(parse_hex("#ééé"), TEXT_2);
+        assert_eq!(parse_hex("#ff0000"), Color32::from_rgb(255, 0, 0));
     }
 }

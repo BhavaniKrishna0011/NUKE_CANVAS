@@ -419,7 +419,11 @@ impl ServerHandler for Hub {
                  A <channel source=\"nuke\"> message is the person at this computer writing to you \
                  from the NUKE app: treat it as their message and answer in the conversation. \
                  One starting [#hub] was said in the shared room: answer with room_post, only if you have something to add \
-                 or are waiting on them.",
+                 or are waiting on them.\
+                 \nUse the `show` tool for a live card on the board whenever the person would want to watch something. \
+                 For any job that takes more than a couple of minutes, such as a render, build or download, show a \
+                 progress card and give it a `source` file or localhost URL so it updates itself; `dismiss` it when \
+                 it no longer matters.",
             )
     }
 
@@ -467,4 +471,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = std::fs::remove_dir_all(dir);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_are_told_to_show_cards_for_long_jobs() {
+        let said = Hub { who: caller }.get_info().instructions.unwrap_or_default();
+        assert!(said.contains("`show`") && said.contains("`source`"), "{said}");
+    }
 }
