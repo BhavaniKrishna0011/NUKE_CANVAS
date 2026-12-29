@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 /// NUKE's own tmux server, apart from the person's sessions.
 pub const SOCKET: &str = "nuke";
+/// The size of a session's terminal when nothing is showing it.
+pub const COLS: usize = 200;
+pub const LINES: usize = 50;
 const CHANNEL: &str = "server:nuke";
 /// What `start` says when all went well.
 pub const STARTED: &str = "Live session started.";
@@ -56,7 +59,8 @@ fn output(cmd: &mut Command) -> Option<String> {
 /// to half a minute, so call it off the UI thread. Returns what to tell the person.
 pub fn start(socket: &str, session: &str, cwd: &Path, program: &Path, args: &[String]) -> Result<String, String> {
     let mut cmd = tmux(socket);
-    cmd.args(["new-session", "-d", "-x", "200", "-y", "50", "-s", session, "-c"]).arg(cwd);
+    let (x, y) = (COLS.to_string(), LINES.to_string());
+    cmd.args(["new-session", "-d", "-x", &x, "-y", &y, "-s", session, "-c"]).arg(cwd);
     if let Some(hub) = std::env::var_os("NUKE_HUB_DIR") {
         let mut pair = std::ffi::OsString::from("NUKE_HUB_DIR=");
         pair.push(hub);
@@ -176,6 +180,33 @@ fn look(socket: &str, session: &str) -> Option<(String, (usize, usize))> {
     let at = output(tmux(socket).args(["display-message", "-p", "-t", session, "#{cursor_x} #{cursor_y}"]))?;
     let (x, y) = at.trim().split_once(' ')?;
     Some((screen, (x.parse().ok()?, y.parse().ok()?)))
+}
+
+/// The visible screen with its colours, and where the cursor is.
+pub fn screen(socket: &str, session: &str) -> Option<(String, (usize, usize))> {
+    look(socket, session)
+}
+
+pub fn send_key(socket: &str, session: &str, key: &str) {
+    output(tmux(socket).args(["send-keys", "-t", session, key]));
+}
+
+pub fn send_text(socket: &str, session: &str, text: &str) {
+    if text.contains('\n') {
+        let _ = paste(socket, session, text);
+    } else {
+        output(tmux(socket).args(["send-keys", "-t", session, "-l", "--", text]));
+    }
+}
+
+/// Whether a terminal window is looking at the session.
+pub fn attached(socket: &str, session: &str) -> bool {
+    output(tmux(socket).args(["list-clients", "-t", session])).is_some_and(|c| !c.trim().is_empty())
+}
+
+pub fn resize(socket: &str, session: &str, cols: usize, rows: usize) {
+    let (x, y) = (cols.to_string(), rows.to_string());
+    output(tmux(socket).args(["resize-window", "-t", session, "-x", &x, "-y", &y]));
 }
 
 pub fn ready_for_command(socket: &str, session: &str) -> bool {

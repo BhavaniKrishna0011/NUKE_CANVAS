@@ -1,7 +1,7 @@
 //! Claude Code's own slash commands for the message box: the list comes from `claude`
 //! itself, and the menu over the box works like the one in the terminal.
 
-use crate::theme::{self, TEXT, TEXT_2, TEXT_3};
+use crate::theme::{TEXT, TEXT_2, TEXT_3};
 use egui::{Key, Modifiers, Rounding, Sense, Ui, Vec2};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -83,6 +83,10 @@ fn text(v: &Value, key: &str) -> String {
 
 fn command(v: &Value) -> Option<Cmd> {
     let name = v["name"].as_str()?.trim_end_matches(" (MCP)").to_string();
+    // Internal ones, which the terminal does not list either.
+    if name.starts_with('_') {
+        return None;
+    }
     let aliases = v["aliases"].as_array().into_iter().flatten();
     Some(Cmd {
         name,
@@ -173,6 +177,15 @@ fn probe(claude: &Path, cwd: &Path, found: impl Fn(&List)) {
     let _ = child.wait();
 }
 
+/// Whether `typed` is the beginnings of some of the words, in order: `seqa` for `senior-qa`.
+fn begins_words(typed: &str, words: &[&str]) -> bool {
+    typed.is_empty()
+        || words.iter().enumerate().any(|(i, word)| {
+            let shared = typed.chars().zip(word.chars()).take_while(|(a, b)| a == b).count();
+            (1..=shared).rev().any(|n| begins_words(&typed[n..], &words[i + 1..]))
+        })
+}
+
 /// How well `name` answers `typed`; lower is better.
 fn score(typed: &str, name: &str) -> Option<u8> {
     let (typed, name) = (typed.to_ascii_lowercase(), name.to_ascii_lowercase());
@@ -185,8 +198,10 @@ fn score(typed: &str, name: &str) -> Option<u8> {
         Some(2)
     } else if name.contains(&typed) {
         Some(3)
-    } else if typed.chars().all(|c| left.any(|n| n == c)) {
+    } else if typed.is_ascii() && begins_words(&typed, &name.split([':', '-', '_', '.']).collect::<Vec<_>>()) {
         Some(4)
+    } else if typed.chars().all(|c| left.any(|n| n == c)) {
+        Some(5)
     } else {
         None
     }
@@ -198,8 +213,10 @@ pub fn rank<'a>(commands: &'a [Cmd], typed: &str) -> Vec<&'a Cmd> {
     let mut hits: Vec<(u8, usize, usize, &str, &Cmd)> = commands
         .iter()
         .filter_map(|c| {
-            let names = std::iter::once(&c.name).chain(&c.aliases);
-            let best = if typed.is_empty() { Some(0) } else { names.filter_map(|n| score(typed, n)).min() }?;
+            // A match on the name itself beats the same match on an alias.
+            let own = score(typed, &c.name).map(|s| s * 2);
+            let other = c.aliases.iter().filter_map(|n| score(typed, n)).min().map(|s| s * 2 + 1);
+            let best = if typed.is_empty() { Some(0) } else { own.into_iter().chain(other).min() }?;
             let length = if typed.is_empty() { 0 } else { c.name.len() };
             Some((best, common(c), length, c.name.as_str(), c))
         })
@@ -450,6 +467,8 @@ mod tests {
         assert_eq!(names("co")[..3], ["compact", "context", "copy"]);
         assert_eq!(names("senior")[0], "engineering-skills:senior-qa");
         assert_eq!(names("seqa"), ["engineering-skills:senior-qa"]);
+        assert!(begins_words("seqa", &["engineering", "skills", "senior", "qa"]));
+        assert!(!begins_words("seqa", &["postgresql", "table", "design"]));
         assert_eq!(names("")[..3], ["compact", "context", "resume"]);
         assert!(names("zzzz").is_empty());
     }

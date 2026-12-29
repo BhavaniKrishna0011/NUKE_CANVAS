@@ -7,6 +7,7 @@ mod cards_view;
 mod docs;
 mod chat_view;
 mod commands;
+mod term_view;
 mod files;
 mod hub;
 mod room_view;
@@ -376,6 +377,8 @@ pub struct NukeApp {
     pending: Vec<chat_view::Pending>,
     /// Slash commands offered over the message box.
     commands: commands::Menu,
+    /// A session's terminal shown in the chat column.
+    term: term_view::State,
 
     // The room, and messages between agents (see `room_view`).
     room: std::sync::Arc<Vec<nuke_desktop::room::Record>>,
@@ -551,6 +554,7 @@ impl NukeApp {
             attached: HashMap::new(),
             pending: Vec::new(),
             commands: Default::default(),
+            term: Default::default(),
             room: Default::default(),
             room_seen: 0,
             room_loaded: false,
@@ -4948,6 +4952,7 @@ mod tests {
             attached: HashMap::new(),
             pending: Vec::new(),
             commands: Default::default(),
+            term: Default::default(),
             room: Default::default(),
             room_seen: 0,
             room_loaded: false,

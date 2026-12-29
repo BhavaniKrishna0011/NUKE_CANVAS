@@ -4,7 +4,7 @@ use super::hub;
 use super::PasteTrigger;
 use super::icons::{self, Icon};
 use super::room_view::Direct;
-use super::{board_io, launch, short_name, NukeApp};
+use super::{board_io, launch, short_name, term_view, NukeApp};
 use crate::board::BoardItem;
 use crate::chat::{self, Tool, Turn};
 use crate::proc_scan::{AgentStatus, ClaudeInfo};
@@ -377,9 +377,11 @@ fn command_turn(ui: &mut Ui, id: egui::Id, name: &str, args: &str, output: &str)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
-                ui.add(egui::Label::new(
-                    egui::RichText::new(shown.as_ref()).monospace().size(12.0).color(TEXT_2),
-                ));
+                // Columns stay lined up: long lines scroll instead of wrapping.
+                egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
+                    let text = egui::RichText::new(term_view::drawable(&shown)).monospace().size(12.0).color(TEXT_2);
+                    ui.add(egui::Label::new(text).extend());
+                });
                 if long {
                     let toggle = if show_all { "Show less" } else { "Show all" };
                     let btn = egui::Button::new(
@@ -722,6 +724,7 @@ impl NukeApp {
         }
         let what = if c.session.waiting_for.is_empty() { "It is waiting for input" } else { &c.session.waiting_for };
         let mut open = false;
+        let mut here = false;
         egui::Frame::none()
             .fill(theme::tint(WAIT, 20))
             .stroke(Stroke::new(1.0_f32, theme::tint(WAIT, 71)))
@@ -733,7 +736,7 @@ impl NukeApp {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 4.0, WAIT);
                     ui.vertical(|ui| {
-                        ui.set_max_width((ui.available_width() - 150.0).max(100.0));
+                        ui.set_max_width((ui.available_width() - 260.0).max(100.0));
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let mut head = short_name(&c.display_name);
                         head.push_str(" is waiting for you");
@@ -743,16 +746,28 @@ impl NukeApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let lbl = egui::RichText::new("Open in Terminal").font(theme::semibold(13.0)).color(theme::ON_ACCENT);
                         open = ui.add(egui::Button::new(lbl).fill(WAIT)).clicked();
+                        if c.live {
+                            here = ui.button("Answer here").clicked();
+                        }
                     });
                 });
             });
         ui.add_space(12.0);
+        if here && !self.term.open(ui.ctx(), c.pid) {
+            self.toast("This session is not in a terminal NUKE started.");
+        }
         if open {
             self.open_in_kitty(c.pid, &c.cwd, true);
         }
     }
 
     fn composer(&mut self, ui: &mut Ui, c: &ClaudeInfo) {
+        if self.term.shows(ui.ctx(), c.pid) {
+            if self.term.draw(ui) {
+                self.open_in_kitty(c.pid, &c.cwd, true);
+            }
+            return;
+        }
         self.waiting_banner(ui, c);
         let state = composer_state(c.live, c.session.status);
         egui::Frame::none()
@@ -875,18 +890,20 @@ impl NukeApp {
             return false;
         };
         if c.session.status == AgentStatus::Waiting || !launch::ready_for_command(launch::SOCKET, &session) {
-            self.toast("Not sent: the terminal is asking something or has text typed in it. Use Open in Terminal.");
+            self.toast("Not sent: the terminal is asking something or has text typed in it.");
+            self.term.open(&self.egui_ctx, c.pid);
             return false;
         }
         let (tx, ctx) = (self.notices.0.clone(), self.egui_ctx.clone());
-        let (pid, cwd) = (c.pid, c.cwd.clone());
+        let (pid, ask) = (c.pid, self.term.ask.clone());
         std::thread::spawn(move || {
             let said = match launch::type_command(launch::SOCKET, &session, &command) {
                 Ok(launch::Typed::Done(Some(reply))) => reply,
                 Ok(launch::Typed::Done(None)) => ["Typed ", &command, " into the session."].concat(),
                 Ok(launch::Typed::Menu) => {
-                    let opened = super::show_in_terminal(pid, &cwd, true, None);
-                    [&command, " opened a menu. ", &opened, "."].concat()
+                    let _ = ask.send(pid);
+                    ctx.request_repaint();
+                    return;
                 }
                 Ok(launch::Typed::Suggests(other)) => {
                     ["Not run: ", &command, " is not a whole command. Claude suggests ", &other, "."].concat()
