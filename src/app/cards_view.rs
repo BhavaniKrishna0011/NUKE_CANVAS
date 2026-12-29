@@ -1,5 +1,6 @@
 //! Live cards floating on the board, linked to their session, and the thread that keeps them current.
 
+use super::cards_draw::{chart, compare, Pictures};
 use super::room_view::is_session;
 use super::NukeApp;
 use crate::theme::{self, LINK, OK, SEPARATOR, SURFACE, TEXT, TEXT_2, TEXT_3, WAIT};
@@ -7,12 +8,16 @@ use chrono::{Local, TimeZone};
 use egui::emath::TSTransform;
 use egui::{Align, Layout, Margin, Painter, Pos2, Rect, Rounding, Sense, Stroke, Ui, Vec2};
 use nuke_desktop::cards::{self, Body, Card, Level, StepState};
-use std::collections::HashMap;
+use nuke_desktop::inbox;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
 const CARD_WIDTH: f32 = 260.0;
+/// Room for two images side by side.
+const COMPARE_WIDTH: f32 = 460.0;
 /// A progress card silent for this long is marked as possibly stuck.
 const STALE_SECS: i64 = 600;
 
@@ -21,11 +26,34 @@ pub struct Shown {
     pub card: Card,
     /// False when the card has a source that cannot be read.
     pub reachable: bool,
+    /// The last click on a choice card could not be delivered.
+    pub failed: bool,
+    /// Clicked and not yet confirmed, so the buttons cannot send twice.
+    pub sending: bool,
 }
 
-/// Reads cards and their sources off the UI thread. Send a card id to dismiss it.
-pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<String>, Receiver<Vec<Shown>>) {
-    let (dismiss_tx, dismiss_rx) = mpsc::channel::<String>();
+pub enum Command {
+    Dismiss(String),
+    /// The person clicked `choice` on this choice card.
+    Answer { card: Box<Card>, choice: String },
+}
+
+/// The message a click sends to the session that asked.
+fn answer_text(card: &Card, choice: &str) -> String {
+    ["[card] \"", &card.title, "\" (key ", &card.key, "): ", choice].concat()
+}
+
+/// Sends the answer to the exact session that asked, then records it on the card. A card
+/// whose session is gone stays unanswered.
+fn deliver(dir: &Path, card: &Card, choice: &str) -> bool {
+    let asked = cards::list_in(dir).contains(card);
+    let Some(pid) = card.pid.filter(|_| asked) else { return false };
+    inbox::post_in(dir, pid, &answer_text(card, choice)).is_ok() && cards::answer_in(dir, card, choice)
+}
+
+/// Reads cards and their sources off the UI thread, and carries out what is clicked on them.
+pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Vec<Shown>>) {
+    let (command_tx, command_rx) = mpsc::channel::<Command>();
     let (out_tx, out_rx) = mpsc::channel();
     thread::spawn(move || {
         let dir = crate::board::hub_dir();
@@ -34,11 +62,23 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<String>, Receiver<Vec<
         // `None` until the first read, so that one is sent even when there are no cards.
         let mut last: Option<Vec<Shown>> = None;
         let mut wait = Duration::ZERO;
+        // Cards whose last click did not get through.
+        let mut undelivered: HashSet<String> = HashSet::new();
         loop {
-            match dismiss_rx.recv_timeout(std::mem::replace(&mut wait, Duration::from_secs(2))) {
-                Ok(id) => {
+            match command_rx.recv_timeout(std::mem::replace(&mut wait, Duration::from_secs(2))) {
+                Ok(Command::Dismiss(id)) => {
                     cards::remove_in(&dir, &id);
                     heard.remove(&id);
+                    undelivered.remove(&id);
+                }
+                Ok(Command::Answer { card, choice }) => {
+                    if deliver(&dir, &card, &choice) {
+                        undelivered.remove(&card.id());
+                    } else {
+                        undelivered.insert(card.id());
+                    }
+                    // Send the list even if unchanged: the app disabled the buttons on click.
+                    last = None;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -69,7 +109,8 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<String>, Receiver<Vec<
                             }
                         }
                     }
-                    Shown { card, reachable }
+                    let failed = undelivered.contains(&card.id());
+                    Shown { card, reachable, failed, sending: false }
                 })
                 .collect();
             if last.as_ref() != Some(&shown) {
@@ -81,7 +122,20 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<String>, Receiver<Vec<
             }
         }
     });
-    (dismiss_tx, out_rx)
+    (command_tx, out_rx)
+}
+
+fn width_of(card: &Card) -> f32 {
+    if matches!(card.body, Body::Compare { .. }) { COMPARE_WIDTH } else { CARD_WIDTH }
+}
+
+/// A guess used only to keep new cards apart, before they have been drawn once.
+fn height_of(card: &Card) -> f32 {
+    match card.body {
+        Body::Chart { .. } => 230.0,
+        Body::Compare { .. } => 260.0,
+        _ => 150.0,
+    }
 }
 
 fn span(secs: i64) -> String {
@@ -128,8 +182,33 @@ fn progress(ui: &mut Ui, updated: i64, done: Option<f64>, total: Option<f64>, et
     }
 }
 
-fn body(ui: &mut Ui, card: &Card) {
+/// The question and its buttons. Returns the option clicked.
+fn choice(ui: &mut Ui, shown: &Shown) -> Option<String> {
+    let Body::Choice { question, options, answer } = &shown.card.body else { return None };
+    let mut clicked = None;
+    label(ui, question.clone(), 13.0, TEXT);
+    if let Some(answer) = answer {
+        label(ui, ["✔ You chose ", answer].concat(), 13.0, theme::OK_TEXT);
+        return None;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for option in options {
+            if ui.add_enabled(!shown.sending, egui::Button::new(option)).clicked() {
+                clicked = Some(option.clone());
+            }
+        }
+    });
+    if shown.failed {
+        label(ui, "Not delivered: that session is not listening.", 12.0, theme::WAIT_TEXT);
+    }
+    clicked
+}
+
+fn body(ui: &mut Ui, card: &Card, pictures: &mut Pictures) {
     match &card.body {
+        Body::Choice { .. } => {}
+        Body::Chart { style, labels, series } => chart(ui, *style, labels, series),
+        Body::Compare { before, after, captions } => compare(ui, pictures, before, after, captions),
         Body::Progress { done, total, eta_seconds, note } => {
             progress(ui, card.updated, *done, *total, *eta_seconds);
             if !note.is_empty() {
@@ -202,6 +281,16 @@ impl NukeApp {
         while let Ok(shown) = self.cards_rx.try_recv() {
             self.cards = shown;
             self.cards_loaded = true;
+            let paths: Vec<&str> = self
+                .cards
+                .iter()
+                .filter_map(|s| match &s.card.body {
+                    Body::Compare { before, after, .. } => Some([before.as_str(), after.as_str()]),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            self.card_pictures.keep(&paths);
         }
     }
 
@@ -226,12 +315,12 @@ impl NukeApp {
         let left = nodes.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
         let left = if left.is_finite() { left } else { 40.0 };
         let bottom = nodes.iter().fold(0.0_f32, |low, r| low.max(r.bottom()));
-        let size = Vec2::new(CARD_WIDTH + 28.0, 150.0);
+        let size_of = |card: &Card| Vec2::new(width_of(card) + 28.0, height_of(card));
         // Cards with a saved place first, so new ones are put clear of them.
         for shown in &self.cards {
             let id = shown.card.id();
             if let Some(at) = self.layout.get(&["card:", &id].concat()) {
-                self.card_rects.entry(id).or_insert(Rect::from_min_size(at, size));
+                self.card_rects.entry(id).or_insert(Rect::from_min_size(at, size_of(&shown.card)));
             }
         }
         for i in 0..self.cards.len() {
@@ -239,6 +328,7 @@ impl NukeApp {
             if self.card_rects.contains_key(&id) {
                 continue;
             }
+            let size = size_of(&self.cards[i].card);
             let owner = self.card_owner(&self.cards[i].card).and_then(|o| self.node_rect(&o));
             let mut spot = Rect::from_min_size(Pos2::new(owner.map_or(left, |r| r.left()), bottom + 56.0), size);
             // Side by side, so lines do not run through cards; wrap at the board's width.
@@ -282,6 +372,7 @@ impl NukeApp {
         let ctx = ui.ctx().clone();
         let to_screen = TSTransform::new(canvas_rect.min.to_vec2() + self.pan, self.zoom);
         let mut dismiss = None;
+        let mut answered = None;
         let mut hovered = false;
         for shown in &self.cards {
             let card = &shown.card;
@@ -306,10 +397,14 @@ impl NukeApp {
                         .rounding(Rounding::same(12.0))
                         .inner_margin(Margin::symmetric(14.0, 10.0))
                         .show(ui, |ui| {
-                            ui.set_width(CARD_WIDTH);
+                            ui.set_width(width_of(card));
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            if card_contents(ui, shown) {
+                            let clicked = card_contents(ui, shown, &mut self.card_pictures);
+                            if clicked.dismissed {
                                 dismiss = Some(id.clone());
+                            }
+                            if let Some(choice) = clicked.choice {
+                                answered = Some((id.clone(), choice));
                             }
                         });
                 })
@@ -322,14 +417,26 @@ impl NukeApp {
         }
         if let Some(id) = dismiss {
             self.cards.retain(|s| s.card.id() != id);
-            let _ = self.cards_tx.send(id);
+            let _ = self.cards_tx.send(Command::Dismiss(id));
+        }
+        if let Some((id, choice)) = answered {
+            if let Some(shown) = self.cards.iter_mut().find(|s| s.card.id() == id) {
+                shown.sending = true;
+                let _ = self.cards_tx.send(Command::Answer { card: Box::new(shown.card.clone()), choice });
+            }
         }
         hovered
     }
 }
 
-/// Title, body and footer. Returns true when **×** is clicked.
-fn card_contents(ui: &mut Ui, shown: &Shown) -> bool {
+#[derive(Default)]
+struct Clicked {
+    dismissed: bool,
+    choice: Option<String>,
+}
+
+/// Title, body and footer, and what was clicked on them.
+fn card_contents(ui: &mut Ui, shown: &Shown, pictures: &mut Pictures) -> Clicked {
     let card = &shown.card;
     let mut dismissed = false;
     ui.horizontal(|ui| {
@@ -341,7 +448,8 @@ fn card_contents(ui: &mut Ui, shown: &Shown) -> bool {
             dismissed = ui.add(x).on_hover_text("Dismiss").clicked();
         });
     });
-    body(ui, card);
+    body(ui, card, pictures);
+    let picked = choice(ui, shown);
     let age = (Local::now().timestamp() - card.updated).max(0);
     let stale = matches!(card.body, Body::Progress { .. }) && age > STALE_SECS;
     let mut foot = [&card.from, " · ", &span(age), " ago"].concat();
@@ -352,5 +460,35 @@ fn card_contents(ui: &mut Ui, shown: &Shown) -> bool {
     }
     let warn = !shown.reachable || stale;
     label(ui, foot, 12.0, if warn { theme::WAIT_TEXT } else { TEXT_3 });
-    dismissed
+    Clicked { dismissed, choice: picked }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_sends_one_message_to_the_session_that_asked() {
+        let dir = std::env::temp_dir().join(nuke_desktop::board::new_id("nuke-choice"));
+        let card = Card {
+            from: "s".into(),
+            pid: Some(std::process::id()),
+            slot: None,
+            key: "merge".into(),
+            title: "Merge?".into(),
+            updated: 1,
+            source: None,
+            body: Body::Choice { question: "Now?".into(), options: vec!["Yes".into(), "No".into()], answer: None },
+        };
+        cards::put_in(&dir, &card).unwrap();
+        // No inbox: nobody is listening, so the card stays unanswered.
+        assert!(!deliver(&dir, &card, "Yes"));
+        assert_eq!(cards::list_in(&dir), [card.clone()]);
+        std::fs::create_dir_all(inbox::dir_in(&dir, std::process::id())).unwrap();
+        assert!(deliver(&dir, &card, "Yes"));
+        assert!(!deliver(&dir, &card, "Yes"));
+        let sent: Vec<String> = inbox::take_in(&dir, std::process::id()).into_iter().map(|m| m.text).collect();
+        assert_eq!(sent, ["[card] \"Merge?\" (key merge): Yes"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

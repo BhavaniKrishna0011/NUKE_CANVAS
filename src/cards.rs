@@ -11,6 +11,10 @@ use std::time::Duration;
 const MAX_ROWS: usize = 20;
 const MAX_CELLS: usize = 6;
 const MAX_TEXT: usize = 400;
+pub const MAX_OPTIONS: usize = 4;
+const MAX_OPTION: usize = 40;
+pub const MAX_POINTS: usize = 20;
+pub const MAX_SERIES: usize = 3;
 const MAX_SOURCE_BYTES: u64 = 16 * 1024;
 const SOURCE_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -47,6 +51,21 @@ pub enum Level {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartStyle {
+    #[default]
+    Bar,
+    Line,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Series {
+    #[serde(default)]
+    pub name: String,
+    pub values: Vec<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Body {
@@ -62,6 +81,22 @@ pub enum Body {
     Checklist { steps: Vec<Step> },
     Table { columns: Vec<String>, rows: Vec<Vec<String>> },
     Message { level: Level, text: String },
+    /// A question with buttons; the click goes back to the session as a message.
+    Choice {
+        question: String,
+        options: Vec<String>,
+        /// The option the person clicked, once it has been delivered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<String>,
+    },
+    Chart { style: ChartStyle, labels: Vec<String>, series: Vec<Series> },
+    /// Two images side by side, by absolute path.
+    Compare {
+        before: String,
+        after: String,
+        #[serde(default)]
+        captions: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -115,9 +150,24 @@ impl Card {
                         && rows.iter().all(|r| r.len() <= MAX_CELLS && r.iter().all(|c| short(c)))
                 }
                 Body::Message { text, .. } => short(text),
+                Body::Choice { question, options, .. } => {
+                    short(question)
+                        && options.len() <= MAX_OPTIONS
+                        && options.iter().all(|o| o.chars().count() <= MAX_OPTION)
+                }
+                Body::Chart { labels, series, .. } => {
+                    labels.len() <= MAX_POINTS
+                        && series.len() <= MAX_SERIES
+                        && labels.iter().all(|l| short(l))
+                        && series.iter().all(|s| short(&s.name) && s.values.len() <= MAX_POINTS)
+                }
+                Body::Compare { before, after, captions } => {
+                    short(before) && short(after) && captions.len() <= 2 && captions.iter().all(|c| short(c))
+                }
             };
         if !fits {
-            return Err("Too big for a card: at most 20 rows, 6 columns and 400 characters each.".into());
+            return Err("Too big for a card: at most 20 rows, 6 columns and 400 characters each; \
+                        choice: 4 options of 40 characters; chart: 20 points, 3 series.".into());
         }
         let empty = match &self.body {
             Body::Progress { done, total, eta_seconds, note } => {
@@ -127,11 +177,29 @@ impl Card {
             Body::Checklist { steps } => steps.is_empty(),
             Body::Table { rows, .. } => rows.is_empty(),
             Body::Message { text, .. } => text.trim().is_empty(),
+            Body::Choice { question, options, .. } => {
+                question.trim().is_empty() || options.len() < 2 || options.iter().any(|o| o.trim().is_empty())
+            }
+            Body::Chart { series, .. } => series.is_empty() || series.iter().any(|s| s.values.is_empty()),
+            Body::Compare { before, after, .. } => before.is_empty() || after.is_empty(),
         };
         if empty {
             return Err("Nothing to show. progress: done+total, eta_seconds, note or source. stats: items. \
-                        checklist: steps. table: columns+rows. message: text."
+                        checklist: steps. table: columns+rows. message: text. \
+                        choice: text+options (2 or more). chart: labels+series. compare: before+after."
                 .into());
+        }
+        match &self.body {
+            Body::Chart { labels, series, .. } if series.iter().any(|s| s.values.len() != labels.len()) => {
+                return Err("chart: every series needs one value per label.".into());
+            }
+            Body::Chart { series, .. } if series.iter().flat_map(|s| &s.values).any(|v| !v.is_finite()) => {
+                return Err("chart: values must be finite numbers.".into());
+            }
+            Body::Compare { before, after, .. } if [before, after].iter().any(|p| !Path::new(p).is_absolute()) => {
+                return Err("compare: `before` and `after` must be absolute image file paths.".into());
+            }
+            _ => {}
         }
         match &self.source {
             Some(_) if !matches!(self.body, Body::Progress { .. }) => Err("`source` is only for progress.".into()),
@@ -198,6 +266,17 @@ pub fn remove_mine_in(base: &Path, from: &str, key: &str, pid: u32) -> bool {
         return true;
     }
     !read_in(base, &shared).is_some_and(|c| held_by_another(&c, pid)) && remove_in(base, &shared)
+}
+
+/// Records the clicked option. False if the card was meanwhile replaced, answered or removed.
+pub fn answer_in(base: &Path, asked: &Card, choice: &str) -> bool {
+    let Some(mut card) = read_in(base, &asked.id()).filter(|c| c == asked) else { return false };
+    let Body::Choice { options, answer, .. } = &mut card.body else { return false };
+    if answer.is_some() || !options.iter().any(|o| o == choice) {
+        return false;
+    }
+    *answer = Some(choice.to_string());
+    put_in(base, &card).is_ok()
 }
 
 pub fn id_of(from: &str, key: &str) -> String {
@@ -327,6 +406,41 @@ mod tests {
         }
         assert!(progress(Some("http://localhost:8765/")).check().is_ok());
         assert!(progress(Some("/tmp/progress.txt")).check().is_ok());
+    }
+
+    #[test]
+    fn new_kinds_say_what_is_wrong() {
+        let with = |body| Card { body, ..progress(None) }.check();
+        let choice = |n: usize| Body::Choice { question: "Go?".into(), options: vec!["Yes".into(); n], answer: None };
+        assert!(with(choice(2)).is_ok());
+        assert!(with(choice(1)).is_err());
+        assert!(with(choice(5)).is_err());
+        let chart = |values: Vec<f64>| Body::Chart {
+            style: ChartStyle::Line,
+            labels: vec!["a".into(), "b".into()],
+            series: vec![Series { name: String::new(), values }],
+        };
+        assert!(with(chart(vec![-1.0, -1.0])).is_ok());
+        assert!(with(chart(vec![1.0])).unwrap_err().contains("one value per label"));
+        assert!(with(chart(vec![1.0, f64::NAN])).is_err());
+        let compare = |before: &str| Body::Compare { before: before.into(), after: "/b.png".into(), captions: vec![] };
+        assert!(with(compare("/a.png")).is_ok());
+        assert!(with(compare("a.png")).is_err());
+    }
+
+    #[test]
+    fn a_choice_is_answered_once_and_only_as_asked() {
+        let dir = std::env::temp_dir().join(crate::board::new_id("nuke-cards"));
+        let body = Body::Choice { question: "Go?".into(), options: vec!["Yes".into(), "No".into()], answer: None };
+        let asked = Card { body, ..progress(None) };
+        put_in(&dir, &asked).unwrap();
+        assert!(!answer_in(&dir, &asked, "Maybe"));
+        let replaced = Card { title: "New question".into(), ..asked.clone() };
+        assert!(!answer_in(&dir, &replaced, "Yes"));
+        assert!(answer_in(&dir, &asked, "Yes"));
+        assert!(!answer_in(&dir, &asked, "No"));
+        assert!(matches!(&list_in(&dir)[0].body, Body::Choice { answer: Some(a), .. } if a == "Yes"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod board_io;
 mod board_pane;
+mod cards_draw;
 mod cards_view;
 mod docs;
 mod chat_view;
@@ -382,7 +383,8 @@ pub struct NukeApp {
     message_lines: bool,
     // Live cards above the board (see `cards_view`).
     cards: Vec<cards_view::Shown>,
-    cards_tx: Sender<String>,
+    cards_tx: Sender<cards_view::Command>,
+    card_pictures: cards_draw::Pictures,
     cards_rx: Receiver<Vec<cards_view::Shown>>,
     /// Where each card sits, in canvas coordinates.
     card_rects: HashMap<String, Rect>,
@@ -561,6 +563,7 @@ impl NukeApp {
             composer_paste: Default::default(),
             layout: layout::Layout::open(crate::board::hub_dir().join("layout.json")),
             cards_tx,
+            card_pictures: Default::default(),
             cards_rx,
             launch_rx: None,
             launch_prompt: String::new(),
@@ -4956,6 +4959,7 @@ mod tests {
             composer_paste: Default::default(),
             layout: layout::Layout::default(),
             cards_tx: mpsc::channel().0,
+            card_pictures: Default::default(),
             cards_rx: mpsc::channel().1,
             launch_rx: None,
             launch_prompt: String::new(),

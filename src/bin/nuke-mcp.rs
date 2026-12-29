@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use nuke_desktop::board::{self, BoardItem};
-use nuke_desktop::cards::{self, Body, Card, Level, Stat, Step, StepState};
+use nuke_desktop::cards::{self, Body, Card, ChartStyle, Level, Series, Stat, Step, StepState};
 use nuke_desktop::{inbox, room};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -132,11 +132,18 @@ struct StepArg {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct SeriesArg {
+    name: Option<String>,
+    /// One number per label.
+    values: Vec<f64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct ShowArg {
     /// Your name for this card. Showing the same key again updates it.
     key: String,
     title: String,
-    /// progress, stats, checklist, table or message
+    /// progress, stats, checklist, table, message, choice, chart or compare
     kind: String,
     /// progress: how much is finished
     done: Option<f64>,
@@ -157,8 +164,22 @@ struct ShowArg {
     columns: Option<Vec<String>>,
     /// table: rows of cells
     rows: Option<Vec<Vec<String>>>,
-    /// message
+    /// message: the text. choice: the question
     text: Option<String>,
+    /// choice: 2 to 4 short button labels
+    options: Option<Vec<String>>,
+    /// chart: bar (default) or line
+    style: Option<String>,
+    /// chart: the x axis, at most 20
+    labels: Option<Vec<String>>,
+    /// chart: at most 3
+    series: Option<Vec<SeriesArg>>,
+    /// compare: absolute path of the left image
+    before: Option<String>,
+    /// compare: absolute path of the right image
+    after: Option<String>,
+    /// compare: captions for the two images
+    captions: Option<Vec<String>>,
     /// message: info (default), ok, warn or error
     level: Option<String>,
 }
@@ -205,7 +226,34 @@ impl ShowArg {
                 },
                 text: self.text.unwrap_or_default(),
             },
-            other => return Err(["Unknown kind: ", other, ". Use progress, stats, checklist, table or message."].concat()),
+            "choice" => Body::Choice {
+                question: self.text.unwrap_or_default(),
+                options: self.options.unwrap_or_default(),
+                answer: None,
+            },
+            "chart" => Body::Chart {
+                style: match self.style.as_deref().unwrap_or("bar") {
+                    "bar" => ChartStyle::Bar,
+                    "line" => ChartStyle::Line,
+                    other => return Err(["Unknown style: ", other].concat()),
+                },
+                labels: self.labels.unwrap_or_default(),
+                series: self
+                    .series
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| Series { name: s.name.unwrap_or_default(), values: s.values })
+                    .collect(),
+            },
+            "compare" => Body::Compare {
+                before: self.before.unwrap_or_default(),
+                after: self.after.unwrap_or_default(),
+                captions: self.captions.unwrap_or_default(),
+            },
+            other => {
+                return Err(["Unknown kind: ", other, ". Use progress, stats, checklist, table, message, choice, chart or compare."]
+                    .concat())
+            }
         };
         Ok(Card {
             from,
@@ -367,9 +415,14 @@ impl Hub {
 
     #[tool(description = "Show the person a live card floating on the NUKE board, linked to your session. Use it for anything they want to watch or glance at: \
         a render or build ETA (kind progress), key numbers (stats), the steps of a task (checklist), a small comparison (table), \
+        numbers over time or across categories (chart), two images side by side (compare), a question they can answer with one \
+        click (choice; this returns at once and the answer arrives later as a channel message), \
         or something that needs their attention (message). Call again with the same key to update it. For long jobs give progress a \
         `source` file or localhost URL once, so you do not have to keep calling.")]
     fn show(&self, Parameters(a): Parameters<ShowArg>) -> CallToolResult {
+        if a.kind == "choice" && !parent_loads_channel(std::os::unix::process::parent_id()) {
+            return fail("This session cannot receive clicks (it was not started as a live NUKE session). Ask in the conversation.");
+        }
         let put = a.into_card((self.who)()).and_then(|card| cards::put_in(&board::hub_dir(), &card));
         match put {
             Ok(()) => text("Shown. Use dismiss with the same key when it no longer matters."),
@@ -423,7 +476,8 @@ impl ServerHandler for Hub {
                  \nUse the `show` tool for a live card on the board whenever the person would want to watch something. \
                  For any job that takes more than a couple of minutes, such as a render, build or download, show a \
                  progress card and give it a `source` file or localhost URL so it updates itself; `dismiss` it when \
-                 it no longer matters.",
+                 it no longer matters. When you need the person to pick between a few options, show a choice card; their click \
+                 arrives as a message starting [card].",
             )
     }
 
