@@ -14,6 +14,7 @@ use std::time::Duration;
 
 /// Turns kept in memory and on screen; older ones stay in the terminal.
 pub const MAX_TURNS: usize = 200;
+const MAX_COMMAND_OUTPUT: usize = 8000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tool {
@@ -54,6 +55,13 @@ pub enum Turn {
         /// Paths handed to `SendUserFile`, as written.
         files: Vec<String>,
     },
+    /// A slash command and its local terminal output.
+    Command {
+        ts: i64,
+        name: String,
+        args: String,
+        output: String,
+    },
 }
 
 #[derive(Default)]
@@ -83,6 +91,13 @@ impl Transcript {
         match obj.get("type").and_then(Value::as_str) {
             Some("user") => self.push_user(&obj, ts, flag("isMeta")),
             Some("assistant") => self.push_assistant(&obj, ts),
+            Some("system") => {
+                if obj.get("subtype").and_then(Value::as_str) == Some("local_command") {
+                    if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                        self.push_command_content(content, ts);
+                    }
+                }
+            }
             // A message typed while the session was busy is recorded as an attachment.
             Some("attachment") => {
                 let Some(a) = obj.get("attachment") else { return };
@@ -148,6 +163,9 @@ impl Transcript {
         }
         let text = text.trim().to_string();
         let text = channel_body(&text).unwrap_or(text);
+        if self.push_command_content(&text, ts) {
+            return;
+        }
         // Slash-command and hook wrappers are XML-ish records, not something the person typed.
         let wrapper = ["<command-", "<local-command", "<system-reminder", "<task-notification", "[Request interrupted"]
             .iter()
@@ -235,6 +253,95 @@ impl Transcript {
                 }
             }
         }
+    }
+
+    fn push_command_content(&mut self, text: &str, ts: i64) -> bool {
+        if let Some(raw_name) = tag_body(text, "command-name") {
+            let name = raw_name.trim().trim_start_matches('/').to_string();
+            if !name.is_empty() {
+                let args = tag_body(text, "command-args").unwrap_or("").trim().to_string();
+                self.turns.push(Turn::Command { ts, name, args, output: String::new() });
+            }
+            return true;
+        }
+        let raw_out = tag_body(text, "local-command-stdout").or_else(|| tag_body(text, "local-command-stderr"));
+        if let Some(raw) = raw_out {
+            let cleaned = cap_chars(strip_ansi(raw).trim(), MAX_COMMAND_OUTPUT);
+            if !cleaned.is_empty() {
+                if let Some(Turn::Command { output, .. }) = self.turns.last_mut() {
+                    if output.is_empty() {
+                        *output = cleaned;
+                    } else {
+                        output.push('\n');
+                        output.push_str(&cleaned);
+                        *output = cap_chars(output, MAX_COMMAND_OUTPUT);
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+}
+
+fn tag_body<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let open = ["<", tag, ">"].concat();
+    let close = ["</", tag, ">"].concat();
+    let (_, after) = s.split_once(&open)?;
+    let (body, _) = after.split_once(&close)?;
+    Some(body)
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some(' '..='/') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('0'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+fn cap_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
     }
 }
 
@@ -482,5 +589,71 @@ mod tests {
         writeln!(f, "{line}").unwrap();
         assert!(fresh_relays(&mut tail, &mut sent).is_some());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_system_and_user_command_records_and_strips_ansi() {
+        let turns = parse(&[
+            r#"{"type":"system","subtype":"local_command","timestamp":"2026-12-28T10:00:00Z","content":"<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>opus</command-args>"}"#,
+            r#"{"type":"system","subtype":"local_command","content":"<local-command-stdout>  Set model to \u001b[1mOpus\u001b[22m  </local-command-stdout>"}"#,
+            r#"{"type":"user","timestamp":"2026-12-28T10:01:00Z","message":{"content":"<command-message>skill</command-message>\n<command-name>/review</command-name>"}}"#,
+            r#"{"type":"user","message":{"content":"<local-command-stderr>\u001b[31mFailed\u001b[0m\n\u001b]8;;https://example.com\u0007docs\u001b]8;;\u0007</local-command-stderr>"}}"#,
+        ]);
+        assert_eq!(
+            turns,
+            [
+                Turn::Command {
+                    ts: 1_798_452_000,
+                    name: "model".into(),
+                    args: "opus".into(),
+                    output: "Set model to Opus".into(),
+                },
+                Turn::Command {
+                    ts: 1_798_452_060,
+                    name: "review".into(),
+                    args: String::new(),
+                    output: "Failed\ndocs".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_orphan_command_output_drops_other_wrappers_and_caps_output() {
+        let long_body = ["a".repeat(7999), "é".repeat(20)].concat();
+        let out_line = serde_json::json!({
+            "type": "user",
+            "message": { "content": format!("<local-command-stdout>{long_body}</local-command-stdout>") }
+        })
+        .to_string();
+        let turns = parse(&[
+            r#"{"type":"user","message":{"content":"<local-command-stdout>orphan</local-command-stdout>"}}"#,
+            r#"{"type":"user","message":{"content":"hi"}}"#,
+            r#"{"type":"system","subtype":"local_command","content":"<local-command-stdout>after user</local-command-stdout>"}"#,
+            r#"{"type":"user","message":{"content":"<local-command-caveat>caveat</local-command-caveat>"}}"#,
+            r#"{"type":"user","message":{"content":"<system-reminder>rem</system-reminder>"}}"#,
+            r#"{"type":"user","message":{"content":"<task-notification>done</task-notification>"}}"#,
+            r#"{"type":"system","subtype":"local_command","content":"<command-name>/compact</command-name>"}"#,
+            &out_line,
+        ]);
+        assert_eq!(turns.len(), 2);
+        assert!(matches!(&turns[0], Turn::User { text, .. } if text == "hi"));
+        let Turn::Command { name, output, .. } = &turns[1] else { panic!() };
+        assert_eq!(name, "compact");
+        assert_eq!(output.chars().count(), MAX_COMMAND_OUTPUT);
+        assert!(output.ends_with('é'));
+    }
+
+    #[test]
+    fn command_turns_respect_max_turns_cap() {
+        let mut t = Transcript::default();
+        for i in 0..=MAX_TURNS {
+            let line = format!(r#"{{"type":"system","subtype":"local_command","content":"<command-name>/cmd{i}</command-name>"}}"#);
+            t.push_line(&line);
+        }
+        assert!(t.truncated);
+        assert_eq!(t.turns.len(), MAX_TURNS);
+        assert!(matches!(&t.turns[0], Turn::Command { name, .. } if name == "cmd1"));
+        assert!(matches!(t.turns.last(), Some(Turn::Command { name, .. }) if name == &format!("cmd{MAX_TURNS}")));
     }
 }

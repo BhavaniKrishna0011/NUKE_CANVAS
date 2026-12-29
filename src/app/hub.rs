@@ -122,6 +122,9 @@ pub fn session_view(turns: &[Turn]) -> Vec<Item> {
                     files: files.clone(),
                 }));
             }
+            Turn::Command { .. } => {
+                out.push(Item::Turn(turn.clone()));
+            }
         }
     }
     out
