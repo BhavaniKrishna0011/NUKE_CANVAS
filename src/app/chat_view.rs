@@ -58,7 +58,7 @@ fn compose(draft: &str, attached: &[BoardItem]) -> Option<String> {
 /// Whether a message sent at `sent` would by now be older than every turn still kept.
 fn scrolled_away(turns: &[Turn], truncated: bool, sent: i64) -> bool {
     let oldest = turns.first().map(|t| match t {
-        Turn::User { ts, .. } | Turn::Assistant { ts, .. } => *ts,
+        Turn::User { ts, .. } | Turn::Assistant { ts, .. } | Turn::Command { ts, .. } => *ts,
     });
     truncated && oldest.is_some_and(|ts| ts > sent + DELIVERY_TIMEOUT.as_secs() as i64)
 }
@@ -351,6 +351,50 @@ fn user_bubble(ui: &mut Ui, text: &str, images: usize) {
     });
 }
 
+/// A slash command echoed right-aligned, with its terminal output below in a frame.
+fn command_turn(ui: &mut Ui, id: egui::Id, name: &str, args: &str, output: &str) {
+    const PREVIEW_LINES: usize = 12;
+    let name = name.trim_start_matches('/');
+    let cmd = if args.is_empty() { ["/", name].concat() } else { ["/", name, " ", args].concat() };
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+            ui.label(egui::RichText::new(cmd).monospace().size(12.0).color(TEXT_2));
+        });
+        if output.is_empty() {
+            return;
+        }
+        let lines: Vec<&str> = output.lines().collect();
+        let long = lines.len() > PREVIEW_LINES;
+        let mut show_all = long && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let shown: std::borrow::Cow<'_, str> =
+            if !long || show_all { output.into() } else { lines[..PREVIEW_LINES].join("\n").into() };
+        egui::Frame::none()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0_f32, SEPARATOR))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(12.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.add(egui::Label::new(
+                    egui::RichText::new(shown.as_ref()).monospace().size(12.0).color(TEXT_2),
+                ));
+                if long {
+                    let toggle = if show_all { "Show less" } else { "Show all" };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(toggle).size(12.0).color(theme::LINK_TEXT_ACCENT),
+                    )
+                    .frame(false);
+                    if ui.add(btn).clicked() {
+                        show_all = !show_all;
+                        ui.data_mut(|d| d.insert_temp(id, show_all));
+                    }
+                }
+            });
+    });
+}
+
 /// The `Used N tools` row, expanding to the list on click.
 fn tool_row(ui: &mut Ui, id: egui::Id, tools: &[Tool]) {
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
@@ -455,7 +499,9 @@ impl NukeApp {
             centred(ui, "Earlier messages are in the terminal.".to_string());
         }
         match turns.first() {
-            Some(Turn::User { ts, .. }) | Some(Turn::Assistant { ts, .. }) => centred(ui, stamp(*ts)),
+            Some(Turn::User { ts, .. }) | Some(Turn::Assistant { ts, .. }) | Some(Turn::Command { ts, .. }) => {
+                centred(ui, stamp(*ts))
+            }
             None => centred(ui, "No messages yet.".to_string()),
         }
         let mut show: Option<String> = None;
@@ -500,6 +546,9 @@ impl NukeApp {
                             }
                         }
                     });
+                }
+                Turn::Command { name, args, output, .. } => {
+                    command_turn(ui, egui::Id::new(("cmd_output", c.pid, i)), name, args, output);
                 }
             }
         }
