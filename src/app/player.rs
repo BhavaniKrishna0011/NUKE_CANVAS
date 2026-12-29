@@ -153,7 +153,7 @@ impl NukeApp {
             }
         }
         self.tab = Tab::Canvas;
-        self.board_open = true;
+        self.show_board();
         match place {
             Place::Board => self.docs.show_board(),
             Place::Tab => self.docs.show_video(),

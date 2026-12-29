@@ -342,6 +342,8 @@ pub struct NukeApp {
     sidebar_search: String,
     board_open: bool,
     board_full: bool,
+    /// No room for the chat and the board side by side.
+    narrow: bool,
     last_canvas_rect: Rect,
 
     // Conversation of the open session, read by `chat::spawn_reader`.
@@ -523,6 +525,7 @@ impl NukeApp {
             sidebar_search: String::new(),
             board_open: true,
             board_full: false,
+            narrow: false,
             last_canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(560.0, 700.0)),
             chat_tx,
             chat_rx,
@@ -626,7 +629,7 @@ impl NukeApp {
     }
 
     fn board_visible(&self) -> bool {
-        self.tab == Tab::Canvas && (self.board_open || self.board_full)
+        self.tab == Tab::Canvas && (self.board_full || (self.board_open && !self.narrow))
     }
 
     fn current_claude(&self) -> Option<&ClaudeInfo> {
@@ -675,8 +678,23 @@ impl NukeApp {
     }
 
     fn toggle_board(&mut self) {
-        self.board_open = !(self.board_open || self.board_full);
-        self.board_full = false;
+        if self.narrow {
+            self.board_full = !self.board_full;
+            self.board_open = true;
+        } else {
+            self.board_open = !(self.board_open || self.board_full);
+            self.board_full = false;
+        }
+    }
+
+    fn show_board(&mut self) {
+        self.board_open = true;
+        self.board_full |= self.narrow;
+    }
+
+    /// Call after the sidebar is drawn.
+    fn fit_to_window(&mut self, ctx: &egui::Context) {
+        self.narrow = ctx.available_rect().width() < 660.0;
     }
 
     fn toggle_table(&mut self) {
@@ -3779,7 +3797,7 @@ impl eframe::App for NukeApp {
 
         self.handle_app_shortcuts(ctx);
         if ctx.input(|i| !i.raw.dropped_files.is_empty()) && !self.board_visible() {
-            self.board_open = true;
+            self.show_board();
             self.tab = Tab::Canvas;
         }
         if !self.board_visible() {
@@ -3789,6 +3807,7 @@ impl eframe::App for NukeApp {
 
         // Order matters: sidebar first so the toolbar stops at its edge.
         self.draw_sidebar(ctx);
+        self.fit_to_window(ctx);
         self.draw_toolbar(ctx);
         match self.tab {
             Tab::Table => self.draw_table(ctx),
@@ -4843,6 +4862,43 @@ mod tests {
         assert!(width(&mut app) >= 220.0);
     }
 
+    #[test]
+    fn a_cramped_window_collapses_the_sidebar_and_gives_the_board_the_whole_width() {
+        let mut app = test_app(mpsc::channel().0, mpsc::channel().1);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut NukeApp, width: f32| {
+            let mut left = 0.0;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    app.draw_sidebar(ctx);
+                    left = ctx.available_rect().left();
+                    app.fit_to_window(ctx);
+                });
+            }
+            left
+        };
+        assert!(frame(&mut app, 1280.0) >= 220.0);
+        assert!(app.board_visible());
+
+        assert!(frame(&mut app, 630.0) <= 64.0);
+        assert!(!app.board_visible(), "the chat keeps the room");
+        app.toggle_board();
+        assert!(app.board_visible() && app.board_full);
+        app.toggle_board();
+        assert!(!app.board_visible());
+        app.show_board();
+        assert!(app.board_full);
+
+        app.board_full = false;
+        assert!(frame(&mut app, 1280.0) >= 220.0);
+        assert!(app.board_visible(), "the side board returns");
+    }
+
     fn test_app(req_tx: Sender<()>, res_rx: Receiver<SystemState>) -> NukeApp {
         NukeApp {
             state: SystemState {
@@ -4865,6 +4921,7 @@ mod tests {
             sidebar_search: String::new(),
             board_open: true,
             board_full: false,
+            narrow: false,
             last_canvas_rect: Rect::NOTHING,
             chat_tx: mpsc::channel().0,
             chat_rx: mpsc::channel().1,

@@ -83,7 +83,7 @@ impl NukeApp {
         load(&mut docs.open[i], ctx);
         docs.active = Showing::Doc(i);
         self.tab = Tab::Canvas;
-        self.board_open = true;
+        self.show_board();
     }
 
     /// The tab strip, and the reader when a document tab is showing.

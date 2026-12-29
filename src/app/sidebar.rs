@@ -79,12 +79,13 @@ fn heading(ui: &mut Ui, text: &str, top: f32) {
 
 impl NukeApp {
     pub(super) fn draw_sidebar(&mut self, ctx: &egui::Context) {
-        if self.sidebar_collapsed() {
+        let cramped = ctx.screen_rect().width() < 800.0;
+        if cramped || self.sidebar_collapsed() {
             egui::SidePanel::left("sidebar_rail")
                 .resizable(false)
                 .exact_width(56.0)
                 .frame(egui::Frame::none().fill(BG_SIDEBAR))
-                .show(ctx, |ui| self.sidebar_rail(ui));
+                .show(ctx, |ui| self.sidebar_rail(ui, cramped));
             return;
         }
         egui::SidePanel::left("sidebar")
@@ -146,11 +147,12 @@ impl NukeApp {
     }
 
     /// The collapsed sidebar: expand, new session, the room and one dot per session.
-    fn sidebar_rail(&mut self, ui: &mut Ui) {
+    fn sidebar_rail(&mut self, ui: &mut Ui, cramped: bool) {
         ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
         ui.add_space(12.0);
         ui.vertical_centered(|ui| {
-            if icons::button(ui, Icon::Sidebar, "Expand sidebar (Ctrl+B)", Vec2::splat(32.0), false).clicked() {
+            // Too narrow to expand: the button would do nothing.
+            if !cramped && icons::button(ui, Icon::Sidebar, "Expand sidebar (Ctrl+B)", Vec2::splat(32.0), false).clicked() {
                 self.toggle_sidebar();
             }
             if icons::button(ui, Icon::Compose, "New session (Ctrl+N)", Vec2::splat(32.0), self.launcher.open).clicked() {

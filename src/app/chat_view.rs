@@ -638,7 +638,7 @@ impl NukeApp {
 
     /// Selects a board item and centres it in the board pane.
     pub(super) fn show_on_board(&mut self, id: &str) {
-        self.board_open = true;
+        self.show_board();
         self.selected_items.clear();
         self.selected_items.insert(id.to_string());
         self.selection = Some(super::Selection::Item(id.to_string()));

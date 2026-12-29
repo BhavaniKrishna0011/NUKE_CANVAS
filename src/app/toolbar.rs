@@ -66,8 +66,9 @@ impl NukeApp {
         });
 
         if self.tab != Tab::Table {
-            let label = if self.board_open { "Hide board (Ctrl+\\)" } else { "Show board (Ctrl+\\)" };
-            if icons::button(ui, Icon::Panel, label, square, self.board_open).clicked() {
+            let shown = self.board_visible();
+            let label = if shown { "Hide board (Ctrl+\\)" } else { "Show board (Ctrl+\\)" };
+            if icons::button(ui, Icon::Panel, label, square, shown).clicked() {
                 self.toggle_board();
             }
         }
@@ -141,7 +142,7 @@ impl NukeApp {
                     let id = ids[next].clone();
                     self.last_shared_node_id = Some(id.clone());
                     self.tab = Tab::Canvas;
-                    self.board_open = true;
+                    self.show_board();
                     self.select_node(&id);
                 }
             }
