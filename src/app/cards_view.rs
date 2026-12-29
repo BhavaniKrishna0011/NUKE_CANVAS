@@ -47,7 +47,9 @@ fn answer_text(card: &Card, choice: &str) -> String {
 /// whose session is gone stays unanswered.
 fn deliver(dir: &Path, card: &Card, choice: &str) -> bool {
     let asked = cards::list_in(dir).contains(card);
-    let Some(pid) = card.pid.filter(|_| asked) else { return false };
+    // A killed session leaves its inbox folder behind, so check the process too.
+    let alive = |p: &u32| Path::new("/proc").join(p.to_string()).exists();
+    let Some(pid) = card.pid.filter(|p| asked && alive(p)) else { return false };
     inbox::post_in(dir, pid, &answer_text(card, choice)).is_ok() && cards::answer_in(dir, card, choice)
 }
 
@@ -489,6 +491,11 @@ mod tests {
         assert!(!deliver(&dir, &card, "Yes"));
         let sent: Vec<String> = inbox::take_in(&dir, std::process::id()).into_iter().map(|m| m.text).collect();
         assert_eq!(sent, ["[card] \"Merge?\" (key merge): Yes"]);
+        // A session that was killed: its folder is still there, its process is not.
+        let dead = Card { key: "old".into(), pid: Some(u32::MAX), ..card };
+        cards::put_in(&dir, &dead).unwrap();
+        std::fs::create_dir_all(inbox::dir_in(&dir, u32::MAX)).unwrap();
+        assert!(!deliver(&dir, &dead, "Yes"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
