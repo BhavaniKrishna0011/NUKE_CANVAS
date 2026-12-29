@@ -3,6 +3,13 @@
 use super::icons::{self, Icon};
 use super::*;
 
+/// How narrow and wide the board pane may be beside the chat: the chat keeps 360 px,
+/// even if that leaves the board less than its usual minimum.
+fn board_width_range(available: f32, screen: f32) -> (f32, f32) {
+    let max = (available - 360.0).min((screen * 0.6).max(380.0)).max(280.0);
+    (max.min(380.0), max)
+}
+
 impl NukeApp {
     /// The board, either as the right-hand pane or filling the content area.
     pub(super) fn draw_board(&mut self, ctx: &egui::Context) {
@@ -10,11 +17,11 @@ impl NukeApp {
         if self.board_full {
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.board_contents(ui));
         } else {
-            let max = (ctx.screen_rect().width() * 0.6).max(380.0);
+            let (min, max) = board_width_range(ctx.available_rect().width(), ctx.screen_rect().width());
             egui::SidePanel::right("board")
                 .resizable(true)
                 .default_width(560.0)
-                .width_range(380.0..=max)
+                .width_range(min..=max)
                 .frame(frame)
                 .show(ctx, |ui| self.board_contents(ui));
         }
@@ -24,12 +31,20 @@ impl NukeApp {
         if self.draw_docs(ui) {
             return;
         }
+        // Beside the chat in a half-width window the header does not fit one row.
+        let narrow = ui.available_width() < 520.0;
         egui::TopBottomPanel::top("board_header")
-            .exact_height(48.0)
+            .exact_height(if narrow { 84.0 } else { 48.0 })
             .frame(egui::Frame::none().fill(BG_BOARD).inner_margin(egui::Margin { left: 18.0, right: 12.0, top: 0.0, bottom: 0.0 }))
             .show_inside(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(egui::RichText::new("Board").font(theme::semibold(13.0)).color(TEXT));
+                if narrow {
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.set_height(if narrow { 36.0 } else { 48.0 });
+                    if !narrow {
+                        ui.label(egui::RichText::new("Board").font(theme::semibold(13.0)).color(TEXT));
+                    }
                     self.board_menu(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (icon, label) = if self.board_full {
@@ -42,10 +57,17 @@ impl NukeApp {
                         }
                         self.tool_overflow(ui);
                         ui.allocate_ui(Vec2::new(124.0, 32.0), |ui| self.tool_row(ui));
-                        ui.add_space(4.0);
-                        self.line_mode(ui);
+                        if !narrow {
+                            ui.add_space(4.0);
+                            self.line_mode(ui);
+                        }
                     });
                 });
+                if narrow {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.line_mode(ui));
+                    });
+                }
             });
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_BOARD))
@@ -240,5 +262,17 @@ impl NukeApp {
                 self.fit_view(self.last_canvas_rect);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_half_width_window_still_leaves_room_to_read_the_chat() {
+        // 944 px window, 264 px sidebar.
+        assert_eq!(board_width_range(680.0, 944.0), (320.0, 320.0));
+        assert_eq!(board_width_range(1656.0, 1920.0), (380.0, 1152.0));
     }
 }
