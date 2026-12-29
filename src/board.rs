@@ -5,7 +5,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const HUB_DIR: &str = "/home/devils/NUKE/hub";
+/// `~/NUKE`, where the shared data lives.
+pub fn nuke_home() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("NUKE")
+}
+
+/// Where a session starts when no folder is given: `~/NUKE`, else the home folder.
+pub fn work_dir() -> String {
+    let nuke = nuke_home();
+    let dir = if nuke.is_dir() { nuke } else { dirs::home_dir().unwrap_or(nuke) };
+    dir.to_string_lossy().into_owned()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -234,7 +244,7 @@ pub fn new_id(prefix: &str) -> String {
 
 /// `NUKE_HUB_DIR` points tests and trial runs away from the real boards.
 pub fn hub_dir() -> PathBuf {
-    std::env::var_os("NUKE_HUB_DIR").map_or_else(|| PathBuf::from(HUB_DIR), PathBuf::from)
+    std::env::var_os("NUKE_HUB_DIR").map_or_else(|| nuke_home().join("hub"), PathBuf::from)
 }
 
 pub fn images_dir() -> PathBuf {

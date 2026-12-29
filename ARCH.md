@@ -65,7 +65,7 @@
        + drawings)    kill rows)           pinning, + Claude,
             |                              History)
             v
-   /home/devils/NUKE/hub/
+   ~/NUKE/hub/
      ├── board.json          ("Main" board)
      ├── boards/<name>.json  (additional board tabs)
      └── images/img-*.png    (pasted / dropped images)
@@ -89,7 +89,7 @@
 - `Rect` and `Note` carry an optional `pinned_node: Option<String>` field (`#[serde(default)]`) so they move automatically when their pinned live node is dragged.
 - **Atomic writes**: serializes to `<file>.tmp` and renames into place.
 - **Data safety**: if a non-empty board file fails JSON deserialization, it is copied to `*.corrupt-<timestamp>.json` before returning an empty vector.
-- **Multi-board tabs**: `Main` maps to `/home/devils/NUKE/hub/board.json`; additional boards live in `/home/devils/NUKE/hub/boards/<name>.json`.
+- **Multi-board tabs**: `Main` maps to `~/NUKE/hub/board.json`; additional boards live in `~/NUKE/hub/boards/<name>.json`.
 
 ### 3. Desktop UI & Interactions (`src/app.rs`)
 - **Wayland ANR avoidance**:

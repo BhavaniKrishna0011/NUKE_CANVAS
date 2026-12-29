@@ -417,7 +417,7 @@ pub struct NukeApp {
     graph_nodes: Vec<FlowNode>,
     graph_edges: Vec<FlowEdge>,
 
-    // Persistent Excalidraw-style board (/home/devils/NUKE/hub)
+    // Persistent Excalidraw-style board (~/NUKE/hub)
     boards: Vec<String>,
     active_board: String,
     renaming_board: Option<(String, String, bool)>, // (old_name, draft, just_opened)
@@ -590,7 +590,7 @@ impl NukeApp {
             align_guides: Vec::new(),
             launcher: ClaudeLauncher {
                 open: false,
-                cwd: "/home/devils/NUKE".to_string(),
+                cwd: board::work_dir(),
                 name: String::new(),
                 prompt: String::new(),
                 remote_control: true,
@@ -1621,9 +1621,9 @@ impl NukeApp {
 
     fn resume_claude_session(&mut self, ctx: &egui::Context, cwd: &str, session_id: &str) {
         let dir = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
-            cwd
+            cwd.to_string()
         } else {
-            "/home/devils/NUKE"
+            board::work_dir()
         };
         if self.launcher.live {
             // Two processes on one conversation would each write their own branch of it.
@@ -1638,13 +1638,13 @@ impl NukeApp {
             }
             let mut args = launch::claude_args(self.history_rc, "", "");
             args.extend(["--resume".to_string(), session_id.to_string()]);
-            self.start_live(ctx, dir.into(), args, String::new());
+            self.start_live(ctx, dir.clone().into(), args, String::new());
             self.history_open = false;
             return;
         }
         let claude_bin = find_claude_bin();
         let mut cmd = Command::new("kitty");
-        cmd.args(["--directory", dir, "-e", claude_bin.to_string_lossy().as_ref()]);
+        cmd.args(["--directory", &dir, "-e", claude_bin.to_string_lossy().as_ref()]);
         if self.history_rc {
             cmd.arg("--remote-control");
         }
@@ -3872,12 +3872,12 @@ fn show_in_terminal(pid: i32, cwd: &str, is_claude: bool, job_id: Option<String>
 
     // 2. Otherwise open a new Kitty window in its CWD (attaching directly to headless Claude jobId)
     let dir = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
-        cwd
+        cwd.to_string()
     } else {
-        "/home/devils/NUKE"
+        board::work_dir()
     };
     let mut cmd = Command::new("kitty");
-    cmd.args(["--directory", dir]);
+    cmd.args(["--directory", &dir]);
     if let Some((session, _)) = &tmux {
         cmd.args(["-e", "tmux", "-L", launch::SOCKET, "attach", "-t", session]);
     } else if is_claude {

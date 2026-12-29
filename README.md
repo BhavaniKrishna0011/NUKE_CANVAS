@@ -80,11 +80,11 @@ Besides progress, numbers, checklists, tables and messages, a card can be:
 - **Kill Session**: graceful `SIGTERM` and `SIGKILL` (`Force (-9)`) with a confirm guard in both the Inspector and the Table view.
 
 ### Whiteboard & Ergonomics
-- **Multiple board tabs** stored under `/home/devils/NUKE/hub/boards/<name>.json` (`Main` maps to `/home/devils/NUKE/hub/board.json`). Confirm guard on delete, automatic backup of corrupt board files (`*.corrupt-<timestamp>.json`).
-- **Editable items**: rectangles (with labels), arrows, freehand pen, inline text, multi-line sticky notes, and images (stored in `/home/devils/NUKE/hub/images/`).
+- **Multiple board tabs** stored under `~/NUKE/hub/boards/<name>.json` (`Main` maps to `~/NUKE/hub/board.json`). Confirm guard on delete, automatic backup of corrupt board files (`*.corrupt-<timestamp>.json`).
+- **Editable items**: rectangles (with labels), arrows, freehand pen, inline text, multi-line sticky notes, and images (stored in `~/NUKE/hub/images/`).
 - **Pin boxes/notes to live nodes**: pinned `Rect` / `Note` items follow their target node when dragged.
 - **Marquee multi-select**, group drag, `20px` snap-to-grid, alignment guides, undo/redo, and Inspector property editor (color, stroke, fill, font size, layer order, duplicate, delete).
-- **Clipboard & drag-drop**: `Ctrl+C` / `Ctrl+V` duplicates selected canvas items or pastes OS clipboard images/text (with `arboard` + `wl-paste` fallback and a toolbar `Paste` button). Dragging image files onto the canvas copies them into `/home/devils/NUKE/hub/images/`.
+- **Clipboard & drag-drop**: `Ctrl+C` / `Ctrl+V` duplicates selected canvas items or pastes OS clipboard images/text (with `arboard` + `wl-paste` fallback and a toolbar `Paste` button). Dragging image files onto the canvas copies them into `~/NUKE/hub/images/`.
 
 ### Shortcuts
 | Key | Action |
@@ -108,18 +108,28 @@ Besides progress, numbers, checklists, tables and messages, a card can be:
 | `Delete` / `Backspace` | Delete selected item(s) |
 | `Esc` | Return to Select |
 
-## Build & Run
+## Install (Linux)
+
+You need a Rust toolchain (`rustc`, `cargo`) and Wayland or X11 with OpenGL.
 
 ```bash
+git clone https://github.com/BhavaniKrishna0011/NUKE_CANVAS.git
+cd NUKE_CANVAS
 cargo build --release
-cargo test
-./target/release/nuke-desktop
+install -Dm755 -t ~/.local/bin target/release/nuke-desktop target/release/nuke-mcp
+claude mcp add --scope user nuke -- ~/.local/bin/nuke-mcp
+nuke-desktop
 ```
 
-## Requirements (Linux)
-- Rust toolchain (`rustc` / `cargo`)
-- Wayland or X11 with OpenGL (`glow` backend)
-- Optional runtime tools: `claude`, `kitty`, `hyprctl` (Hyprland focus/routing), `wl-paste` (Wayland clipboard fallback)
+NUKE keeps its boards, room and cards in `~/NUKE/hub`; set `NUKE_HUB_DIR` to use another folder.
+
+Optional tools: `claude`, `tmux` (live chat), `kitty`, `hyprctl` (Hyprland window focus), `wl-paste` (Wayland clipboard fallback), `libmpv` (video playback).
+
+Run the tests with `cargo test`.
 
 ## Architecture
 See [ARCH.md](ARCH.md) for module responsibilities, data flow, persistence format, and design decisions.
+
+## License
+
+[MIT](LICENSE). The bundled Inter and JetBrains Mono fonts are under the SIL Open Font License; see `assets/fonts/`.
