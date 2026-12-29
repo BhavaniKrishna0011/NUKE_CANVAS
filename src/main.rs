@@ -1,3 +1,4 @@
+mod memory;
 mod app;
 use nuke_desktop::board;
 mod chat;
@@ -7,6 +8,7 @@ mod theme;
 use app::NukeApp;
 
 fn main() -> eframe::Result<()> {
+    memory::limit_pools();
     let native_options = eframe::NativeOptions {
         vsync: false,
         viewport: egui::ViewportBuilder::default()

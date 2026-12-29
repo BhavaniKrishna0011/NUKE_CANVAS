@@ -147,6 +147,7 @@ impl Engine {
                 }
                 wake();
             }
+            crate::memory::release();
         });
         Engine { commands, shared, width }
     }
@@ -273,6 +274,9 @@ fn play(
         (c"audio-client-name", c"NUKE"),
         (c"keep-open", c"yes"),
         (c"vo", c"libmpv"),
+        // The default is a thread per core, each holding its own frames: 16 cores cost
+        // twice the memory of 4, which already decode 1080p in real time.
+        (c"vd-lavc-threads", c"4"),
     ];
     if !sound {
         options.push((c"ao", c"null"));
