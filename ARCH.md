@@ -28,7 +28,9 @@
 | `src/app/mpv.rs` | `libmpv` loaded at run time; one thread per playing file. |
 | `src/app/player.rs` | The video player on the board or in a tab. |
 | `src/app/hub.rs` | Who a hub message reaches; hiding hub exchanges from session chats. |
-| `src/app/launch.rs` | Live sessions in NUKE's own tmux server. |
+| `src/app/launch.rs` | Live sessions in NUKE's own tmux server, and typing commands into them. |
+| `src/app/commands.rs` | Claude Code's command list and the menu over the message box. |
+| `src/app/term_view.rs` | A session's terminal inside the chat column, for menus and permission questions. |
 
 ## Sharing the hub
 

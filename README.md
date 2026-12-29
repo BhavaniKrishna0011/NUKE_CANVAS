@@ -40,7 +40,11 @@ The name must be `nuke`: NUKE looks for `server:nuke`, and messages arrive tagge
 
 ### Slash commands
 
-In a session NUKE started, a message beginning with `/`, such as `/model opus` or `/compact`, is typed into that session's terminal, and typing `/` lists common ones. NUKE sends nothing while the terminal is asking something or has text in it. If a command opens a menu, such as a bare `/model`, NUKE opens the terminal. `/model <name>` also changes the default model for new sessions.
+In a session NUKE started, type `/` in the message box for every command Claude Code offers there, including skills, plugin and MCP commands. Typing filters the list; ↑ and ↓ choose, Tab completes, Enter runs, Esc closes. The command is typed into the session's terminal, and its output appears in the chat. A half-typed name is not run, and `/model <name>` also changes the default model for new sessions.
+
+A command that opens a menu, such as `/model` or `/usage`, shows the session's terminal inside NUKE: arrows, Enter, Esc and typing go to the session, and **Open in Terminal** opens a real window. Permission questions can be answered the same way with **Answer here**. Ctrl+C and Ctrl+D are not passed on.
+
+The list is read from a short-lived `claude -p` started in the session's folder, which calls no model.
 
 ### Sending messages to a session (research preview)
 NUKE can send to a session only if it was started with the channel enabled:
