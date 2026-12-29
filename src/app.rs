@@ -318,6 +318,10 @@ impl InspectorUndoTracker {
     }
 }
 
+/// Keys of the view settings in `hub/layout.json`.
+const TEXT_SIZE: &str = "ui:text-size";
+const SIDEBAR: &str = "ui:sidebar-collapsed";
+
 pub struct NukeApp {
     state: SystemState,
     scan_tx: Sender<()>,
@@ -617,6 +621,7 @@ impl NukeApp {
         };
         app.rebuild_graph();
         app.auto_layout(true);
+        app.restore_view(&cc.egui_ctx);
         app
     }
 
@@ -687,10 +692,44 @@ impl NukeApp {
         self.show_inspector = !self.show_inspector;
     }
 
+    /// Applies the saved text size. egui's own zoom keys are replaced by ours,
+    /// which keep to a usable range and are remembered.
+    fn restore_view(&mut self, ctx: &egui::Context) {
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.set_zoom_factor(self.layout.get(TEXT_SIZE).map_or(1.0, |p| p.x));
+    }
+
+    fn set_text_size(&mut self, ctx: &egui::Context, size: f32) {
+        let size = (size.clamp(0.7, 2.0) * 10.0).round() / 10.0;
+        ctx.set_zoom_factor(size);
+        self.layout.set(TEXT_SIZE.into(), Pos2::new(size, 0.0));
+    }
+
+    fn sidebar_collapsed(&self) -> bool {
+        self.layout.get(SIDEBAR).is_some_and(|p| p.x > 0.0)
+    }
+
+    fn toggle_sidebar(&mut self) {
+        let collapsed = !self.sidebar_collapsed();
+        self.layout.set(SIDEBAR.into(), Pos2::new(f32::from(collapsed), 0.0));
+    }
+
     /// Window-wide shortcuts. They are consumed so the board's number keys never see them.
     fn handle_app_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
         let hit = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
+        if hit(Key::B) {
+            self.toggle_sidebar();
+        }
+        if hit(Key::Plus) || hit(Key::Equals) {
+            self.set_text_size(ctx, ctx.zoom_factor() + 0.1);
+        }
+        if hit(Key::Minus) {
+            self.set_text_size(ctx, ctx.zoom_factor() - 0.1);
+        }
+        if hit(Key::Num0) {
+            self.set_text_size(ctx, 1.0);
+        }
         if hit(Key::Backslash) {
             self.toggle_board();
         }
@@ -1348,6 +1387,10 @@ impl NukeApp {
             }
             if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::C) && self.tab == Tab::Canvas {
                 do_copy = true;
+            }
+            // Ctrl+number is a window shortcut, not a board tool.
+            if i.modifiers.command {
+                return;
             }
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
                 do_delete = true;
@@ -4730,6 +4773,74 @@ mod tests {
         assert_eq!(fmt_ctx_tokens(1_250_000), "1.2M ctx");
         assert_eq!(fmt_ctx_tokens(1_260_000), "1.3M ctx");
         assert_eq!(fmt_tokens_commas(142_350), "142,350");
+    }
+
+    /// One frame with `key` pressed while Ctrl is held.
+    fn ctrl_key(app: &mut NukeApp, ctx: &egui::Context, key: egui::Key) {
+        let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }],
+            modifiers,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.handle_app_shortcuts(ctx);
+        });
+        let _ = ctx.run(Default::default(), |_| {});
+    }
+
+    #[test]
+    fn ctrl_plus_and_minus_resize_text_within_limits_and_are_remembered() {
+        let mut app = test_app(mpsc::channel().0, mpsc::channel().1);
+        let ctx = egui::Context::default();
+        app.restore_view(&ctx);
+        ctrl_key(&mut app, &ctx, egui::Key::Equals);
+        assert_eq!(ctx.zoom_factor(), 1.1);
+        ctrl_key(&mut app, &ctx, egui::Key::Plus);
+        assert_eq!(ctx.zoom_factor(), 1.2);
+        for _ in 0..20 {
+            ctrl_key(&mut app, &ctx, egui::Key::Plus);
+        }
+        assert_eq!(ctx.zoom_factor(), 2.0);
+        for _ in 0..30 {
+            ctrl_key(&mut app, &ctx, egui::Key::Minus);
+        }
+        assert_eq!(ctx.zoom_factor(), 0.7);
+
+        let next = egui::Context::default();
+        app.restore_view(&next);
+        let _ = next.run(Default::default(), |_| {});
+        assert_eq!(next.zoom_factor(), 0.7);
+        ctrl_key(&mut app, &next, egui::Key::Num0);
+        assert_eq!(next.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn ctrl_b_collapses_the_sidebar_and_it_stays_collapsed() {
+        let mut app = test_app(mpsc::channel().0, mpsc::channel().1);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let width = |app: &mut NukeApp| {
+            let mut left = 0.0;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    app.draw_sidebar(ctx);
+                    left = ctx.available_rect().left();
+                });
+            }
+            left
+        };
+        assert!(width(&mut app) >= 220.0);
+        ctrl_key(&mut app, &ctx, egui::Key::B);
+        assert!(width(&mut app) <= 64.0);
+        app.layout.clear();
+        assert!(width(&mut app) <= 64.0, "resetting the board layout keeps the view settings");
+        ctrl_key(&mut app, &ctx, egui::Key::B);
+        assert!(width(&mut app) >= 220.0);
     }
 
     fn test_app(req_tx: Sender<()>, res_rx: Receiver<SystemState>) -> NukeApp {

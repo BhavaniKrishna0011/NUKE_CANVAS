@@ -166,6 +166,24 @@ impl NukeApp {
             close(ui);
         }
         ui.separator();
+        ui.horizontal(|ui| {
+            let size = ui.ctx().zoom_factor();
+            ui.label(egui::RichText::new("Text size").color(TEXT_2));
+            let mut chosen = None;
+            if ui.button("-").on_hover_text("Smaller (Ctrl+-)").clicked() {
+                chosen = Some(size - 0.1);
+            }
+            if ui.button(format!("{:.0}%", size * 100.0)).on_hover_text("Reset (Ctrl+0)").clicked() {
+                chosen = Some(1.0);
+            }
+            if ui.button("+").on_hover_text("Larger (Ctrl++)").clicked() {
+                chosen = Some(size + 0.1);
+            }
+            if let Some(size) = chosen {
+                let ctx = ui.ctx().clone();
+                self.set_text_size(&ctx, size);
+            }
+        });
         ui.checkbox(&mut self.notify_enabled, "Notify when a session needs you");
         if ui.button("Refresh now").clicked() {
             self.refresh();

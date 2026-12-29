@@ -10,6 +10,7 @@ pub enum Icon {
     Search,
     Terminal,
     Panel,
+    Sidebar,
     More,
     Select,
     Note,
@@ -32,6 +33,7 @@ fn strokes(icon: Icon) -> &'static [&'static [(f32, f32)]] {
         Icon::Search => &[&[(16.5, 16.5), (20.0, 20.0)]],
         Icon::Terminal => &[&[(7.0, 10.0), (10.0, 12.0), (7.0, 14.0)], &[(13.0, 15.0), (17.0, 15.0)]],
         Icon::Panel => &[&[(14.0, 4.0), (14.0, 20.0)]],
+        Icon::Sidebar => &[&[(9.0, 4.0), (9.0, 20.0)]],
         Icon::More => &[],
         Icon::Select => &[&[(5.0, 3.0), (19.0, 11.0), (13.0, 13.0), (11.0, 19.0), (5.0, 3.0)]],
         Icon::Note => &[
@@ -76,7 +78,7 @@ pub fn paint(painter: &Painter, r: Rect, icon: Icon, color: Color32) {
         Icon::Search => {
             painter.circle_stroke(at(11.0, 11.0), 7.0 * k, st);
         }
-        Icon::Terminal | Icon::Panel => frame((3.0, 4.0), (21.0, 20.0), 3.0),
+        Icon::Terminal | Icon::Panel | Icon::Sidebar => frame((3.0, 4.0), (21.0, 20.0), 3.0),
         Icon::Shape => frame((4.0, 6.0), (20.0, 18.0), 2.0),
         Icon::More => {
             for x in [6.0, 12.0, 18.0] {

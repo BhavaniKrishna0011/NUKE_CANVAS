@@ -79,6 +79,14 @@ fn heading(ui: &mut Ui, text: &str, top: f32) {
 
 impl NukeApp {
     pub(super) fn draw_sidebar(&mut self, ctx: &egui::Context) {
+        if self.sidebar_collapsed() {
+            egui::SidePanel::left("sidebar_rail")
+                .resizable(false)
+                .exact_width(56.0)
+                .frame(egui::Frame::none().fill(BG_SIDEBAR))
+                .show(ctx, |ui| self.sidebar_rail(ui));
+            return;
+        }
         egui::SidePanel::left("sidebar")
             .resizable(true)
             .default_width(264.0)
@@ -107,6 +115,11 @@ impl NukeApp {
             theme::semibold(14.0),
             TEXT,
         );
+        let hide = Rect::from_min_size(Pos2::new(head.right() - 80.0, head.center().y - 16.0), Vec2::splat(32.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(hide));
+        if icons::button(&mut child, Icon::Sidebar, "Collapse sidebar (Ctrl+B)", Vec2::splat(32.0), false).clicked() {
+            self.toggle_sidebar();
+        }
         let slot = Rect::from_min_size(Pos2::new(head.right() - 44.0, head.center().y - 16.0), Vec2::splat(32.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
         if icons::button(&mut child, Icon::Compose, "New session (Ctrl+N)", Vec2::splat(32.0), self.launcher.open).clicked() {
@@ -130,6 +143,50 @@ impl NukeApp {
                     );
                 });
             });
+    }
+
+    /// The collapsed sidebar: expand, new session, the room and one dot per session.
+    fn sidebar_rail(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            if icons::button(ui, Icon::Sidebar, "Expand sidebar (Ctrl+B)", Vec2::splat(32.0), false).clicked() {
+                self.toggle_sidebar();
+            }
+            if icons::button(ui, Icon::Compose, "New session (Ctrl+N)", Vec2::splat(32.0), self.launcher.open).clicked() {
+                self.toggle_launcher();
+            }
+        });
+        ui.add_space(12.0);
+        let unread = self.unread_room();
+        if row(ui, "Room: hub", 36.0, self.view == View::Room, |ui, r| {
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, "#", FontId::proportional(15.0), TEXT_2);
+            if unread > 0 {
+                ui.painter().circle_filled(r.center() + Vec2::new(10.0, -8.0), 4.0, ACCENT);
+            }
+        })
+        .on_hover_text("Room: hub")
+        .clicked()
+        {
+            self.open_room();
+        }
+        let mut clicked = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for c in &self.state.claudes {
+                let name = short_name(&c.display_name);
+                let word = status_word(c.session.status, c.session.status_duration_secs);
+                let on = self.view == View::Session && self.session_pid == Some(c.pid);
+                let resp = row(ui, &format!("{name}, {word}"), 36.0, on, |ui, r| {
+                    status_dot(ui, r.center(), c.session.status);
+                });
+                if resp.on_hover_text(format!("{name}\n{word}")).clicked() {
+                    clicked = Some(format!("claude-{}", c.pid));
+                }
+            }
+        });
+        if let Some(id) = clicked {
+            self.select_node(&id);
+        }
     }
 
     fn sidebar_sessions(&mut self, ui: &mut Ui) {

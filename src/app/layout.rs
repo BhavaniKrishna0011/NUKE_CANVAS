@@ -41,7 +41,8 @@ impl Layout {
     }
 
     pub fn clear(&mut self) {
-        self.spots.clear();
+        // "ui:" entries are view settings, not places.
+        self.spots.retain(|key, _| key.starts_with("ui:"));
         self.dirty = true;
     }
 
