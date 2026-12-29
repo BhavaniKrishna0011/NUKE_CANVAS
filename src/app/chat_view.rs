@@ -807,6 +807,9 @@ impl NukeApp {
 impl NukeApp {
     fn message_box(&mut self, ui: &mut Ui, c: &ClaudeInfo) {
         let id = egui::Id::new(("message", c.pid));
+        while let Ok((pid, command)) = self.commands.returned.try_recv() {
+            restore_draft(&mut self.drafts, pid, command);
+        }
         let mut draft = self.drafts.remove(&c.pid).unwrap_or_default();
         let attached = self.attached.entry(c.pid).or_default().clone();
         for item in &attached {
@@ -895,7 +898,7 @@ impl NukeApp {
             return false;
         }
         let (tx, ctx) = (self.notices.0.clone(), self.egui_ctx.clone());
-        let (pid, ask) = (c.pid, self.term.ask.clone());
+        let (pid, ask, back) = (c.pid, self.term.ask.clone(), self.commands.back.clone());
         std::thread::spawn(move || {
             let said = match launch::type_command(launch::SOCKET, &session, &command) {
                 Ok(launch::Typed::Done(Some(reply))) => reply,
@@ -906,9 +909,13 @@ impl NukeApp {
                     return;
                 }
                 Ok(launch::Typed::Suggests(other)) => {
+                    let _ = back.send((pid, command.clone()));
                     ["Not run: ", &command, " is not a whole command. Claude suggests ", &other, "."].concat()
                 }
-                Err(e) => e,
+                Err(e) => {
+                    let _ = back.send((pid, command));
+                    e
+                }
             };
             let _ = tx.send(said);
             ctx.request_repaint();

@@ -209,6 +209,12 @@ pub fn resize(socket: &str, session: &str, cols: usize, rows: usize) {
     output(tmux(socket).args(["resize-window", "-t", session, "-x", &x, "-y", &y]));
 }
 
+/// Gives the terminal its usual size back. `resize` pins it, so the pin is removed too.
+pub fn restore_size(socket: &str, session: &str) {
+    resize(socket, session, COLS, LINES);
+    output(tmux(socket).args(["set-window-option", "-u", "-t", session, "window-size"]));
+}
+
 pub fn ready_for_command(socket: &str, session: &str) -> bool {
     look(socket, session).is_some_and(|(screen, cursor)| box_is_empty(&screen, cursor))
 }

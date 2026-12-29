@@ -238,7 +238,15 @@ struct Row {
 fn rows(list: &List, draft: &str) -> Vec<Row> {
     let Some(rest) = draft.strip_prefix('/') else { return Vec::new() };
     if let Some(typed) = rest.strip_prefix("model ") {
-        return list
+        // First while no name is typed, so that a second Enter cannot switch models.
+        let picker = typed.is_empty().then(|| Row {
+            fill: "/model".to_string(),
+            label: "Choose in the picker".to_string(),
+            hint: String::new(),
+            about: String::new(),
+            complete: true,
+        });
+        let models = list
             .models
             .iter()
             .filter(|m| m.starts_with(typed) && *m != typed)
@@ -248,8 +256,8 @@ fn rows(list: &List, draft: &str) -> Vec<Row> {
                 hint: String::new(),
                 about: "Also the default for new sessions".to_string(),
                 complete: true,
-            })
-            .collect();
+            });
+        return picker.into_iter().chain(models).collect();
     }
     if rest.contains(char::is_whitespace) || rest.contains('/') {
         return Vec::new();
@@ -284,13 +292,17 @@ pub struct Menu {
     dismissed: Option<String>,
     scroll: bool,
     pub open: bool,
+    /// Commands that were not run, to put back in the box, by session pid.
+    pub back: Sender<(i32, String)>,
+    pub returned: Receiver<(i32, String)>,
 }
 
 impl Default for Menu {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         let (lists, seen) = (HashMap::new(), String::new());
-        Self { lists, tx, rx, selected: 0, seen, dismissed: None, scroll: false, open: false }
+        let (back, returned) = mpsc::channel();
+        Self { lists, tx, rx, selected: 0, seen, dismissed: None, scroll: false, open: false, back, returned }
     }
 }
 
@@ -418,7 +430,7 @@ impl Menu {
             draft.clone_from(&row.fill);
             if entered && row.complete {
                 outcome.run = true;
-            } else if !row.complete || row.fill == "/model" {
+            } else if !row.complete {
                 draft.push(' ');
             }
             move_to_end(ui, id, draft);
@@ -477,6 +489,9 @@ mod tests {
     fn rows_follow_what_is_in_the_box() {
         let list = list();
         assert_eq!(rows(&list, "/model op").iter().map(|r| r.fill.clone()).collect::<Vec<_>>(), ["/model opus", "/model opusplan"]);
+        let bare = rows(&list, "/model ");
+        assert_eq!(bare[0].fill, "/model", "Enter on a bare name opens the picker");
+        assert_eq!(bare[1].fill, "/model opus");
         assert!(rows(&list, "/context ").is_empty());
         assert!(rows(&list, "/home/x").is_empty());
         assert!(rows(&list, "hello").is_empty());

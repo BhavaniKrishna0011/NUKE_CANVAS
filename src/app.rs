@@ -748,6 +748,9 @@ impl NukeApp {
     /// Window-wide shortcuts. They are consumed so the board's number keys never see them.
     fn handle_app_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
+        if self.term.focused(ctx) {
+            return;
+        }
         let hit = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
         if hit(Key::B) {
             self.toggle_sidebar();
@@ -3889,6 +3892,8 @@ fn show_in_terminal(pid: i32, cwd: &str, is_claude: bool, job_id: Option<String>
     let mut cmd = Command::new("kitty");
     cmd.args(["--directory", &dir]);
     if let Some((session, _)) = &tmux {
+        // The panel may have pinned it small; the window should set the size.
+        launch::restore_size(launch::SOCKET, session);
         cmd.args(["-e", "tmux", "-L", launch::SOCKET, "attach", "-t", session]);
     } else if is_claude {
         let claude_bin = find_claude_bin();

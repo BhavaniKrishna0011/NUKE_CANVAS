@@ -213,8 +213,12 @@ fn watch(session: String, rx: Receiver<Ask>, tx: Sender<Screen>, ctx: egui::Cont
         }
     }
     if resized {
-        launch::resize(socket, &session, launch::COLS, launch::LINES);
+        launch::restore_size(socket, &session);
     }
+}
+
+fn panel_id(pid: i32) -> egui::Id {
+    egui::Id::new(("terminal", pid))
 }
 
 pub struct State {
@@ -262,12 +266,17 @@ impl State {
         self.panel.is_some()
     }
 
+    /// Whether keys are going to the session.
+    pub fn focused(&self, ctx: &egui::Context) -> bool {
+        self.panel.as_ref().is_some_and(|p| ctx.memory(|m| m.has_focus(panel_id(p.pid))))
+    }
+
     /// Draws the open panel. True asks for a real terminal instead.
     pub fn draw(&mut self, ui: &mut Ui) -> bool {
         let Some(panel) = &mut self.panel else { return false };
         let font = FontId::monospace(FONT);
         let (mut close, mut terminal) = (false, false);
-        let id = egui::Id::new(("terminal", panel.pid));
+        let id = panel_id(panel.pid);
         egui::Frame::none()
             .fill(BG_CHAT)
             .stroke(Stroke::new(1.0_f32, BORDER))
@@ -343,7 +352,8 @@ impl State {
                     ui.label(egui::RichText::new("Click the terminal to type in it.").size(12.0).color(theme::WAIT_TEXT));
                 }
             });
-        if close {
+        // Closed first, so it does not resize the session under the real window.
+        if close || terminal {
             self.panel = None;
         }
         terminal
