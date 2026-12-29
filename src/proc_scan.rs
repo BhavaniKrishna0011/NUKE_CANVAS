@@ -1500,6 +1500,10 @@ pub fn parse_claude_transcript_lines(lines: &[String], mtime: f64) -> ClaudeSess
         let etype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let ts = obj.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
         let is_sidechain = obj.get("isSidechain").and_then(|v| v.as_bool()).unwrap_or(false);
+        // A subagent's lines are not the session's.
+        if is_sidechain {
+            continue;
+        }
         if etype == "ai-title" {
             if let Some(t) = obj.get("aiTitle").and_then(|v| v.as_str()) {
                 title = t.to_string();
@@ -1509,7 +1513,7 @@ pub fn parse_claude_transcript_lines(lines: &[String], mtime: f64) -> ClaudeSess
                 last_prompt = p.to_string();
             }
         } else if etype == "assistant" {
-            if !is_sidechain {
+            {
                 if let Some(msg) = obj.get("message") {
                     if let Some(m) = msg.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                         last_model = m.to_string();
@@ -2005,5 +2009,17 @@ mod tests {
         assert!(subagents_active(Some(&transcript), now_epoch()));
         assert!(!subagents_active(Some(&transcript), now_epoch() + 600.0));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn subagent_lines_do_not_speak_for_the_session() {
+        let lines = [
+            r#"{"type":"user","message":{"content":"mine"}}"#.to_string(),
+            r#"{"type":"user","isSidechain":true,"message":{"content":"subagent prompt"}}"#.to_string(),
+            r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"subagent reply"}]}}"#.to_string(),
+        ];
+        let session = parse_claude_transcript_lines(&lines, 0.0);
+        assert_eq!(session.last_prompt, "mine");
+        assert_eq!(session.latest_action, "User: mine");
     }
 }

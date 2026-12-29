@@ -55,6 +55,14 @@ fn compose(draft: &str, attached: &[BoardItem]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Whether a message sent at `sent` would by now be older than every turn still kept.
+fn scrolled_away(turns: &[Turn], truncated: bool, sent: i64) -> bool {
+    let oldest = turns.first().map(|t| match t {
+        Turn::User { ts, .. } | Turn::Assistant { ts, .. } => *ts,
+    });
+    truncated && oldest.is_some_and(|ts| ts > sent + DELIVERY_TIMEOUT.as_secs() as i64)
+}
+
 /// Puts an undelivered message back, ahead of anything typed since.
 pub(super) fn restore_draft(drafts: &mut HashMap<i32, String>, pid: i32, text: String) {
     let draft = drafts.entry(pid).or_default();
@@ -507,11 +515,16 @@ impl NukeApp {
         // Each transcript turn confirms at most one pending message.
         let mut seen: Vec<bool> = vec![false; self.chat_turns.len()];
         let turns = self.chat_turns.clone();
+        let truncated = self.chat_truncated;
         self.pending.retain(|p| {
             if p.pid != pid {
                 return true;
             }
-            let after = Local::now().timestamp() - p.sent.elapsed().as_secs() as i64 - 5;
+            let sent = Local::now().timestamp() - p.sent.elapsed().as_secs() as i64;
+            if scrolled_away(&turns, truncated, sent) {
+                return false;
+            }
+            let after = sent - 5;
             let hit = turns.iter().enumerate().find(|(i, t)| {
                 !seen[*i] && matches!(t, Turn::User { ts, text, .. } if *text == p.text && (*ts == 0 || *ts >= after))
             });
@@ -924,5 +937,13 @@ mod tests {
         restore_draft(&mut drafts, 2, "only".into());
         assert_eq!(drafts[&1], "lost one\nnew words");
         assert_eq!(drafts[&2], "only");
+    }
+
+    #[test]
+    fn a_message_older_than_the_kept_history_is_not_called_lost() {
+        let turns = [Turn::User { ts: 1000, text: "later".into(), images: 0 }];
+        assert!(scrolled_away(&turns, true, 500));
+        assert!(!scrolled_away(&turns, false, 500), "nothing was dropped");
+        assert!(!scrolled_away(&turns, true, 990), "sent about when the oldest kept turn was");
     }
 }

@@ -39,9 +39,11 @@ pub(super) fn sync_if_current(
     name: &str,
     base: &[BoardItem],
     mine: &[BoardItem],
-) -> Option<Option<Vec<BoardItem>>> {
+) -> Option<(Option<SystemTime>, Option<Vec<BoardItem>>)> {
     let live = gate.lock().unwrap_or_else(|e| e.into_inner());
-    (gen >= *live).then(|| board::sync_board_in(dir, name, base, mine))
+    // Stamped before writing: our own write then causes one more look, which also finds
+    // anything posted in the meantime.
+    (gen >= *live).then(|| (board::modified_in(dir, name), board::sync_board_in(dir, name, base, mine)))
 }
 
 /// Whether the room file differs from what was last read. The first look always does.
@@ -82,13 +84,14 @@ pub fn spawn(gate: Gate, wake: impl Fn() + Send + 'static) -> (Sender<Command>, 
                     Err(e) => Reply::Failed(e),
                 },
                 Ok(Command::Watch(name)) => {
-                    seen = board::modified_in(&dir, &name);
+                    // The board may have changed since the app read it: look once.
+                    seen = None;
                     watched = name;
                     continue;
                 }
                 Ok(Command::Sync { gen, name, base, mine }) => {
-                    let Some(merged) = sync_if_current(&gate, &dir, gen, &name, &base, &mine) else { continue };
-                    seen = board::modified_in(&dir, &name);
+                    let Some((stamp, merged)) = sync_if_current(&gate, &dir, gen, &name, &base, &mine) else { continue };
+                    seen = stamp;
                     watched = name;
                     Reply::Synced { gen, sent: mine, merged }
                 }
@@ -234,5 +237,17 @@ mod tests {
         assert!(is_news(&mut seen, None), "the empty room is read first");
         assert!(!is_news(&mut seen, None));
         assert!(is_news(&mut seen, Some(std::time::UNIX_EPOCH)));
+    }
+
+    #[test]
+    fn a_save_leaves_the_board_to_be_looked_at_again() {
+        let dir = std::env::temp_dir().join(board::new_id("nuke-seen"));
+        board::sync_board_in(&dir, "Main", &[], &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let note = BoardItem::Text { id: "t".into(), x: 0.0, y: 0.0, text: "t".into(), color: "#9aa0a6".into(), font_size: 13.0 };
+        let (stamp, _) = sync_if_current(&Gate::default(), &dir, 0, "Main", &[], &[note]).unwrap();
+        // The stamp predates the write, so a post made right after it cannot hide.
+        assert_ne!(stamp, board::modified_in(&dir, "Main"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
