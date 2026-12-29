@@ -233,9 +233,65 @@ struct Row {
     about: String,
     /// Nothing more is needed, so choosing it with Enter runs it.
     complete: bool,
+    /// Whether Enter chooses it. Inside a sentence Enter sends, so only Tab or a click does.
+    takes_enter: bool,
+    /// Where the cursor goes, in characters.
+    cursor: usize,
 }
 
-fn rows(list: &List, draft: &str) -> Vec<Row> {
+/// The `/word` that ends at the cursor, when it is not the start of the box: where it
+/// begins, and whether only commands come before it.
+fn later_token(list: &List, draft: &str, cursor: usize) -> Option<(usize, bool)> {
+    let end = draft.char_indices().nth(cursor).map_or(draft.len(), |(i, _)| i);
+    if draft[end..].starts_with(|c: char| !c.is_whitespace()) {
+        return None;
+    }
+    let start = draft[..end].rfind(char::is_whitespace).map(|i| i + draft[i..].chars().next().map_or(1, char::len_utf8))?;
+    let word = draft[start..end].strip_prefix('/')?;
+    if word.contains('/') {
+        return None;
+    }
+    let stacked = draft[..start]
+        .split_whitespace()
+        .all(|w| w.strip_prefix('/').is_some_and(|n| list.commands.iter().any(|c| c.name == n && stacks(c))));
+    Some((start, stacked))
+}
+
+/// Whether a command means something after another one, or inside a sentence. The
+/// terminal's own commands do not.
+fn stacks(c: &Cmd) -> bool {
+    !COMMON.contains(&c.name.as_str()) && !TERMINAL_ONLY.iter().any(|(name, ..)| *name == c.name)
+}
+
+/// Skills to offer for a `/word` further into the box. Choosing one only fills it in, so
+/// that arguments or another skill can follow.
+fn later_rows(list: &List, draft: &str, cursor: usize, start: usize, stacked: bool) -> Vec<Row> {
+    let end = draft.char_indices().nth(cursor).map_or(draft.len(), |(i, _)| i);
+    let typed = &draft[start + 1..end];
+    let after = draft[end..].strip_prefix(' ').unwrap_or(&draft[end..]);
+    rank(&list.commands, typed)
+        .into_iter()
+        .filter(|c| stacks(c))
+        // Inside a sentence a loose match would open the list for any path.
+        .filter(|c| stacked || std::iter::once(&c.name).chain(&c.aliases).any(|n| score(typed, n).is_some_and(|s| s <= 2)))
+        // A name typed in full needs no list.
+        .take_while(|c| c.name != typed)
+        .map(|c| Row {
+            fill: [&draft[..start], "/", &c.name, " ", after].concat(),
+            label: ["/", &c.name].concat(),
+            hint: c.hint.clone(),
+            about: c.about.clone(),
+            complete: false,
+            takes_enter: stacked,
+            cursor: draft[..start].chars().count() + c.name.chars().count() + 2,
+        })
+        .collect()
+}
+
+fn rows(list: &List, draft: &str, cursor: usize) -> Vec<Row> {
+    if let Some((start, stacked)) = later_token(list, draft, cursor) {
+        return later_rows(list, draft, cursor, start, stacked);
+    }
     let Some(rest) = draft.strip_prefix('/') else { return Vec::new() };
     if let Some(typed) = rest.strip_prefix("model ") {
         // First while no name is typed, so that a second Enter cannot switch models.
@@ -245,6 +301,8 @@ fn rows(list: &List, draft: &str) -> Vec<Row> {
             hint: String::new(),
             about: String::new(),
             complete: true,
+            takes_enter: true,
+            cursor: "/model".len(),
         });
         let models = list
             .models
@@ -256,6 +314,8 @@ fn rows(list: &List, draft: &str) -> Vec<Row> {
                 hint: String::new(),
                 about: "Also the default for new sessions".to_string(),
                 complete: true,
+                takes_enter: true,
+                cursor: "/model ".len() + m.chars().count(),
             });
         return picker.into_iter().chain(models).collect();
     }
@@ -270,6 +330,8 @@ fn rows(list: &List, draft: &str) -> Vec<Row> {
             hint: c.hint.clone(),
             about: c.about.clone(),
             complete: c.hint.is_empty(),
+            takes_enter: true,
+            cursor: c.name.chars().count() + 1 + usize::from(!c.hint.is_empty()),
         })
         .collect()
 }
@@ -348,7 +410,7 @@ impl Menu {
     ) -> Outcome {
         let mut outcome = Outcome::default();
         self.open = false;
-        if !draft.starts_with('/') {
+        if !draft.contains('/') {
             self.dismissed = None;
             return outcome;
         }
@@ -361,7 +423,10 @@ impl Menu {
         if self.dismissed.as_deref() == Some(draft) {
             return outcome;
         }
-        let rows = rows(&list, draft);
+        let cursor = egui::TextEdit::load_state(ui.ctx(), id)
+            .and_then(|s| s.cursor.char_range())
+            .map_or_else(|| draft.chars().count(), |r| r.primary.index);
+        let rows = rows(&list, draft, cursor);
         if rows.is_empty() {
             if let Some(c) = argument_hint(&list, draft) {
                 ui.label(egui::RichText::new([&c.hint, "  ", &c.about].concat()).size(12.0).color(TEXT_3));
@@ -391,7 +456,8 @@ impl Menu {
             }
             // Enter on a box that already says the selected command is left to send it.
             let enter = |i: &egui::InputState| i.key_pressed(Key::Enter) && !i.modifiers.shift;
-            if rows[self.selected].fill != *draft && ui.input(enter) && pressed(ui, Key::Enter) {
+            let row = &rows[self.selected];
+            if row.takes_enter && row.fill != *draft && ui.input(enter) && pressed(ui, Key::Enter) {
                 chosen = Some((self.selected, true));
             }
         }
@@ -430,18 +496,18 @@ impl Menu {
             draft.clone_from(&row.fill);
             if entered && row.complete {
                 outcome.run = true;
-            } else if !row.complete {
+            } else if !row.complete && row.cursor > draft.chars().count() {
                 draft.push(' ');
             }
-            move_to_end(ui, id, draft);
+            move_cursor(ui, id, row.cursor);
         }
         outcome
     }
 }
 
-fn move_to_end(ui: &mut Ui, id: egui::Id, draft: &str) {
+fn move_cursor(ui: &mut Ui, id: egui::Id, to: usize) {
     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-    let end = egui::text::CCursor::new(draft.chars().count());
+    let end = egui::text::CCursor::new(to);
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
     state.store(ui.ctx(), id);
     ui.memory_mut(|m| m.request_focus(id));
@@ -485,17 +551,48 @@ mod tests {
         assert!(names("zzzz").is_empty());
     }
 
+    fn at_end(list: &List, draft: &str) -> Vec<Row> {
+        rows(list, draft, draft.chars().count())
+    }
+
+    fn fills(rows: Vec<Row>) -> Vec<String> {
+        rows.into_iter().map(|r| r.fill).collect()
+    }
+
+    #[test]
+    fn another_skill_can_follow_or_sit_inside_a_sentence() {
+        let list = list();
+        let second = at_end(&list, "/plugin:v:quick /seqa");
+        assert_eq!(second[0].fill, "/plugin:v:quick /engineering-skills:senior-qa ");
+        assert!(!second[0].complete, "Enter must not send");
+        assert!(second[0].takes_enter);
+        for sentence in ["look in /dev", "check /api", "é use /sen", "/compact then /sen"] {
+            let offered = at_end(&list, sentence);
+            assert!(offered.iter().all(|r| !r.takes_enter), "Enter must send: {sentence}");
+        }
+        assert_eq!(fills(at_end(&list, "é use /sen")), ["é use /engineering-skills:senior-qa "]);
+        assert_eq!(rows(&list, "a /sen b", 6)[0].fill, "a /engineering-skills:senior-qa b");
+        assert_eq!(rows(&list, "a /sen b", 6)[0].cursor, "a /engineering-skills:senior-qa ".len());
+        // The terminal's own commands mean nothing here, and ordinary text still sends.
+        assert!(at_end(&list, "please /compact").is_empty());
+        assert!(at_end(&list, "please /cont").is_empty());
+        assert!(at_end(&list, "look in /seqa").is_empty());
+        assert!(at_end(&list, "see /home/x").is_empty());
+        assert!(at_end(&list, "use /plugin:v:quick").is_empty());
+        assert!(rows(&list, "a /sen b", 4).is_empty(), "cursor inside the word");
+    }
+
     #[test]
     fn rows_follow_what_is_in_the_box() {
         let list = list();
-        assert_eq!(rows(&list, "/model op").iter().map(|r| r.fill.clone()).collect::<Vec<_>>(), ["/model opus", "/model opusplan"]);
-        let bare = rows(&list, "/model ");
+        assert_eq!(at_end(&list, "/model op").iter().map(|r| r.fill.clone()).collect::<Vec<_>>(), ["/model opus", "/model opusplan"]);
+        let bare = at_end(&list, "/model ");
         assert_eq!(bare[0].fill, "/model", "Enter on a bare name opens the picker");
         assert_eq!(bare[1].fill, "/model opus");
-        assert!(rows(&list, "/context ").is_empty());
-        assert!(rows(&list, "/home/x").is_empty());
-        assert!(rows(&list, "hello").is_empty());
-        assert!(!rows(&list, "/compact")[0].complete);
+        assert!(at_end(&list, "/context ").is_empty());
+        assert!(at_end(&list, "/home/x").is_empty());
+        assert!(at_end(&list, "hello").is_empty());
+        assert!(!at_end(&list, "/compact")[0].complete);
         assert_eq!(argument_hint(&list, "/compact ").map(|c| c.hint.as_str()), Some("<instructions>"));
         assert_eq!(argument_hint(&list, "/compact now"), None);
     }

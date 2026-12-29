@@ -178,6 +178,11 @@ impl NukeApp {
                     if !self.room_loaded {
                         self.room_loaded = true;
                         self.room_seen = records.len();
+                    } else {
+                        let last = self.room_seen.checked_sub(1).and_then(|i| self.room.get(i));
+                        self.room_seen = last
+                            .and_then(|seen| records.iter().position(|r| r.id == seen.id))
+                            .map_or(0, |i| i + 1);
                     }
                     self.room = std::sync::Arc::new(records);
                 }

@@ -28,8 +28,32 @@ pub struct Record {
     pub item_id: Option<String>,
 }
 
+const MAX_LINES: usize = 2000;
+const KEEP_LINES: usize = 1000;
+
 pub fn file_in(base: &Path) -> PathBuf {
     base.join("rooms/hub.jsonl")
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("jsonl.tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(tmp, path)
+}
+
+fn trim_in(base: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let total = bytes.iter().filter(|&&b| b == b'\n').count();
+    if total <= MAX_LINES {
+        return Ok(());
+    }
+    let split = bytes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == b'\n').then_some(i + 1))
+        .nth(total - KEEP_LINES - 1)
+        .unwrap_or(0);
+    write_atomic(&base.join("rooms/hub.old.jsonl"), &bytes[..split])?;
+    write_atomic(path, &bytes[split..])
 }
 
 pub fn post_in(
@@ -55,12 +79,18 @@ pub fn post_in(
     let _lock = lock_in(base).map_err(err)?;
     let path = file_in(base);
     fs::create_dir_all(base.join("rooms")).map_err(err)?;
+    let prev = fs::read(&path).ok();
     // A half-written last line must not swallow this one.
-    if fs::read(&path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
+    if prev.as_ref().is_some_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
         line.insert(0, '\n');
     }
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(path).map_err(err)?;
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(&path).map_err(err)?;
     f.write_all(line.as_bytes()).map_err(err)?;
+    drop(f);
+    if let Some(mut bytes) = prev {
+        bytes.extend_from_slice(line.as_bytes());
+        let _ = trim_in(base, &path, &bytes);
+    }
     Ok(record)
 }
 
@@ -90,6 +120,43 @@ mod tests {
         assert_eq!(read_in(&dir, Some(&a.id)), all[1..]);
         assert_eq!(all[1].text, "two\nlines");
         assert!(fs::read_to_string(file_in(&dir)).unwrap().contains("\"kind\":\"relay\""));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trims_past_limit_and_archives_older_lines() {
+        let dir = std::env::temp_dir().join(new_id("nuke-trim"));
+        fs::create_dir_all(dir.join("rooms")).unwrap();
+        let mut seed = String::new();
+        for i in 0..MAX_LINES {
+            let r = Record {
+                id: format!("m-{i}"),
+                ts: i as i64,
+                from: "a".into(),
+                to: None,
+                kind: Kind::Text,
+                text: i.to_string(),
+                item_id: None,
+            };
+            seed.push_str(&serde_json::to_string(&r).unwrap());
+            seed.push('\n');
+        }
+        fs::write(file_in(&dir), seed).unwrap();
+        let last = post_in(&dir, "a", None, Kind::Text, "last", None).unwrap();
+
+        let kept = read_in(&dir, None);
+        assert_eq!(kept.len(), KEEP_LINES);
+        assert_eq!(kept.first().unwrap().id, format!("m-{}", MAX_LINES + 1 - KEEP_LINES));
+        assert_eq!(kept.last().unwrap().id, last.id);
+
+        let old: Vec<Record> = fs::read_to_string(dir.join("rooms/hub.old.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(old.len(), MAX_LINES + 1 - KEEP_LINES);
+        assert_eq!(old.first().unwrap().id, "m-0");
+        assert_eq!(old.last().unwrap().id, format!("m-{}", MAX_LINES - KEEP_LINES));
         let _ = fs::remove_dir_all(dir);
     }
 }

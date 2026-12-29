@@ -130,7 +130,18 @@ fn lines_of(screen: &str) -> Vec<Line> {
     lines
 }
 
-/// What a key does in the session. Ctrl+C and Ctrl+D are left out: they can end it.
+/// The Ctrl keys passed on, by letter. Left out: C and D can end the session and Z suspends
+/// it. V arrives as a paste.
+fn ctrl(key: Key) -> Option<&'static str> {
+    const PASSED: [&str; 22] = [
+        "C-a", "C-b", "C-e", "C-f", "C-g", "C-h", "C-i", "C-j", "C-k", "C-l", "C-m", "C-n", "C-o", "C-p", "C-q",
+        "C-r", "C-s", "C-t", "C-u", "C-w", "C-x", "C-y",
+    ];
+    let name = key.name().to_ascii_lowercase();
+    PASSED.iter().copied().find(|k| k[2..] == name)
+}
+
+/// What a key does in the session.
 #[derive(Debug, PartialEq)]
 pub enum Press {
     Key(&'static str),
@@ -140,6 +151,9 @@ pub enum Press {
 pub fn press(event: &Event) -> Option<Press> {
     match event {
         Event::Text(t) | Event::Paste(t) => Some(Press::Text(t.clone())),
+        // egui reports Ctrl+X as a cut, not as a key.
+        Event::Cut => Some(Press::Key("C-x")),
+        Event::Key { key, pressed: true, modifiers, .. } if modifiers.ctrl && !modifiers.alt => ctrl(*key).map(Press::Key),
         Event::Key { key, pressed: true, modifiers, .. } if !modifiers.ctrl && !modifiers.alt => {
             let name = match key {
                 Key::ArrowUp => "Up",
@@ -291,7 +305,7 @@ impl State {
                         terminal = ui.small_button("Open in Terminal").clicked();
                     });
                 });
-                let how = "Arrows, Enter, Esc and typing go to the session.";
+                let how = "Arrows, Enter, Esc, typing and Ctrl shortcuts go to the session, except Ctrl+C, D and Z.";
                 ui.label(egui::RichText::new(how).size(12.0).color(TEXT_3));
                 let glyph = ui.fonts(|f| f.glyph_width(&font, 'M'));
                 let cols = ((ui.available_width() / glyph) as usize).clamp(40, 200);
@@ -387,6 +401,10 @@ mod tests {
         assert_eq!(press(&key(Key::ArrowUp, Modifiers::NONE)), Some(Press::Key("Up")));
         assert_eq!(press(&key(Key::C, Modifiers::CTRL)), None);
         assert_eq!(press(&key(Key::D, Modifiers::CTRL)), None);
+        assert_eq!(press(&key(Key::Z, Modifiers::CTRL)), None);
+        assert_eq!(press(&key(Key::Backslash, Modifiers::CTRL)), None);
+        assert_eq!(press(&key(Key::R, Modifiers::CTRL)), Some(Press::Key("C-r")));
+        assert_eq!(press(&Event::Copy), None);
         assert_eq!(press(&Event::Text("s".into())), Some(Press::Text("s".into())));
     }
 }

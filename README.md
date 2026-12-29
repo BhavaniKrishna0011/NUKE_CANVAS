@@ -13,7 +13,7 @@ A file a session sends (`SendUserFile`) appears as a card with its size, a previ
 Paths of `.md` files in a reply or in `# hub` are links. Clicking one opens a reader in a tab beside the board; **×** closes it.
 
 ## The hub
-A message in `# hub` goes to sessions that are working or waiting on you, plus any you `@mention`. They reply in the hub, only when they have something to say, and the exchange stays out of their own chats.
+A message in `# hub` goes to sessions that are working or waiting on you, plus any you `@mention`. They reply in the hub, only when they have something to say, and the exchange stays out of their own chats. Past 2,000 messages the room keeps the newest 1,000 and moves the rest to `hub/rooms/hub.old.jsonl`, replacing the previous archive.
 
 ## Videos
 **Open** on a video card plays it on the board; the menu beside it has **Open in new tab** and **Open in external player** (your default app). One video plays at a time, and sound carries on while NUKE is in the background. This uses the system's `libmpv.so.2`; without it, videos only open externally.
@@ -47,7 +47,9 @@ The name must be `nuke`: NUKE looks for `server:nuke`, and messages arrive tagge
 
 In a session NUKE started, type `/` in the message box for every command Claude Code offers there, including skills, plugin and MCP commands. Typing filters the list; ↑ and ↓ choose, Tab completes, Enter runs, Esc closes. The command is typed into the session's terminal, and its output appears in the chat. A half-typed name is not run, and `/model <name>` also changes the default model for new sessions.
 
-A command that opens a menu, such as `/model` or `/usage`, shows the session's terminal inside NUKE: arrows, Enter, Esc and typing go to the session, and **Open in Terminal** opens a real window. Permission questions can be answered the same way with **Answer here**. Ctrl+C and Ctrl+D are not passed on.
+Type another `/` for a further skill, straight after the first or inside a sentence. Skills named at the start of the box all load, up to five. One named inside a sentence is only a mention, which Claude can act on. Choosing a further one fills it in without sending, and the terminal's own commands are not offered. Inside a sentence Enter sends the message as written; use Tab or a click to fill a name in.
+
+A command that opens a menu, such as `/model` or `/usage`, shows the session's terminal inside NUKE: arrows, Enter, Esc and typing go to the session, and **Open in Terminal** opens a real window. Permission questions can be answered the same way with **Answer here**. Ctrl shortcuts go to the session too, except Ctrl+C, D and Z.
 
 The list is read from a short-lived `claude -p` started in the session's folder, which calls no model.
 

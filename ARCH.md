@@ -9,7 +9,7 @@
 | `src/main.rs` | Window options and launch. |
 | `src/lib.rs` | What the app and `nuke-mcp` share: `board`, `room`, `inbox`, `cards`. |
 | `src/board.rs` | `BoardItem`, board files, the hub lock, three-way merge, images. |
-| `src/room.rs` | The append-only room log. |
+| `src/room.rs` | The append-only room log, trimmed into an archive past 2,000 lines. |
 | `src/inbox.rs` | Per-session message files and the channel command-line check. |
 | `src/bin/nuke-mcp.rs` | MCP server over stdio (`rmcp`): board and room tools, channel delivery. |
 | `src/chat.rs` | Transcript to conversation turns, followed incrementally on its own thread. |
