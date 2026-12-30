@@ -449,9 +449,14 @@ impl ProcScanner {
         for apid in &agy_pids {
             let p = &raw_map[apid];
             let chain = ancestors(*apid, &raw_map);
-            let owner_claude = chain.iter().copied().find(|a| claude_set.contains(a));
             let prompt = extract_agy_prompt(&p.cmdline);
             let is_hub = p.cmdline.iter().any(|a| a == "--hub");
+            let owner_claude = chain.iter().copied().find(|a| claude_set.contains(a)).or_else(|| {
+                // Run in the background it outlives its shell and is handed to init, but
+                // it keeps the environment of the session that started it.
+                let env = std::fs::read(format!("/proc/{apid}/environ")).ok().filter(|_| !is_hub)?;
+                session_in_env(&env).filter(|pid| claude_set.contains(pid))
+            });
             let is_ide = chain
                 .iter()
                 .any(|&a| a != *apid && raw_map.get(&a).is_some_and(|x| x.comm == "antigravity-ide"));
@@ -1073,6 +1078,12 @@ fn truncate_chars(s: &str, max_len: usize) -> String {
     let mut out: String = s.chars().take(max_len.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// The pid of the Claude session a process was started from, as `/proc/<pid>/environ` has it.
+fn session_in_env(environ: &[u8]) -> Option<i32> {
+    let value = environ.split(|&b| b == 0).find_map(|var| var.strip_prefix(b"CLAUDE_PID="))?;
+    std::str::from_utf8(value).ok()?.parse().ok()
 }
 
 fn extract_agy_prompt(cmdline: &[String]) -> String {
@@ -1832,6 +1843,13 @@ mod tests {
         let null_ts = r#"{"status": "idle", "statusUpdatedAt": null}"#;
         let n = parse_claude_session_meta_str(null_ts, now_ms).unwrap();
         assert_eq!(n.status_updated_at_ms, None);
+    }
+
+    #[test]
+    fn a_detached_process_still_names_its_session() {
+        assert_eq!(session_in_env(b"HOME=/h\0CLAUDE_PID=2882615\0X=1\0"), Some(2882615));
+        assert_eq!(session_in_env(b"HOME=/h\0OLD_CLAUDE_PID=5\0"), None);
+        assert_eq!(session_in_env(b"CLAUDE_PID=\0"), None);
     }
 
     #[test]
