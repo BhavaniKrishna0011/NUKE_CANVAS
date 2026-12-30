@@ -6,6 +6,7 @@ mod cards_draw;
 mod cards_view;
 mod docs;
 mod chat_view;
+mod steps;
 mod commands;
 mod term_view;
 mod files;

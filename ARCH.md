@@ -18,6 +18,7 @@
 | `src/app.rs` | App state, canvas, Inspector, Table, launcher, History, Kitty, Kill Session. |
 | `src/app/sidebar.rs`, `toolbar.rs`, `board_pane.rs`, `icons.rs` | Layout. |
 | `src/app/chat_view.rs`, `room_view.rs` | Conversation, message box, room, message lines. |
+| `src/app/steps.rs` | Tool calls grouped under the text they followed; the "Message from nuke" card. |
 | `src/app/board_io.rs` | Saver thread: locked merge, outside changes, room, sending. |
 | `src/cards.rs` | Live cards: one file each, validation, reading a progress source. |
 | `src/app/cards_view.rs` | Cards floating on the canvas, linked to sessions; their reader thread and choice answers. |

@@ -4,6 +4,7 @@ Native Rust desktop application (`eframe` / `egui`): a chat app for **Claude Cod
 
 ## Chat, room and shared board
 - **Sessions** in the sidebar open as a conversation, read from the session transcript.
+- Commands and other tool calls appear where they happened in the reply, grouped as "Ran 2 commands, read 1 file". Open a group, then a row, to see the command and its output; images the agent read show a preview.
 - **`# hub`** is a room you and every agent share (`hub/rooms/hub.jsonl`). Direct messages between agents show as compact rows, and as blue **Messages** lines on the board for ten minutes.
 - **Board** items can be listed, viewed and posted by agents through `nuke-mcp`. Images show who posted them and how many sessions have read them; notes can hand work to another session.
 

@@ -4,9 +4,9 @@ use super::hub;
 use super::PasteTrigger;
 use super::icons::{self, Icon};
 use super::room_view::Direct;
-use super::{board_io, launch, short_name, term_view, NukeApp};
+use super::{board_io, launch, short_name, steps, term_view, NukeApp};
 use crate::board::BoardItem;
-use crate::chat::{self, Tool, Turn};
+use crate::chat::{self, Part, Turn};
 use crate::proc_scan::{AgentStatus, ClaudeInfo};
 use crate::theme::{self, ACCENT, BG_CHAT, BORDER, SEPARATOR, SURFACE, TEXT, TEXT_2, TEXT_3, WAIT, LINK};
 use chrono::{Local, TimeZone};
@@ -58,7 +58,7 @@ fn compose(draft: &str, attached: &[BoardItem]) -> Option<String> {
 /// Whether a message sent at `sent` would by now be older than every turn still kept.
 fn scrolled_away(turns: &[Turn], truncated: bool, sent: i64) -> bool {
     let oldest = turns.first().map(|t| match t {
-        Turn::User { ts, .. } | Turn::Assistant { ts, .. } | Turn::Command { ts, .. } => *ts,
+        Turn::User { ts, .. } | Turn::Assistant { ts, .. } | Turn::Command { ts, .. } | Turn::Compacted { ts, .. } => *ts,
     });
     truncated && oldest.is_some_and(|ts| ts > sent + DELIVERY_TIMEOUT.as_secs() as i64)
 }
@@ -353,7 +353,6 @@ fn user_bubble(ui: &mut Ui, text: &str, images: usize) {
 
 /// A slash command echoed right-aligned, with its terminal output below in a frame.
 fn command_turn(ui: &mut Ui, id: egui::Id, name: &str, args: &str, output: &str) {
-    const PREVIEW_LINES: usize = 12;
     let name = name.trim_start_matches('/');
     let cmd = if args.is_empty() { ["/", name].concat() } else { ["/", name, " ", args].concat() };
     ui.vertical(|ui| {
@@ -364,6 +363,13 @@ fn command_turn(ui: &mut Ui, id: egui::Id, name: &str, args: &str, output: &str)
         if output.is_empty() {
             return;
         }
+        output_block(ui, id, output, TEXT_2);
+    });
+}
+
+/// Terminal output in a frame; a long one shows its first lines until asked for more.
+pub(super) fn output_block(ui: &mut Ui, id: egui::Id, output: &str, color: egui::Color32) {
+    const PREVIEW_LINES: usize = 12;
         let lines: Vec<&str> = output.lines().collect();
         let long = lines.len() > PREVIEW_LINES;
         let mut show_all = long && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
@@ -379,7 +385,7 @@ fn command_turn(ui: &mut Ui, id: egui::Id, name: &str, args: &str, output: &str)
                 ui.spacing_mut().item_spacing.y = 6.0;
                 // Columns stay lined up: long lines scroll instead of wrapping.
                 egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
-                    let text = egui::RichText::new(term_view::drawable(&shown)).monospace().size(12.0).color(TEXT_2);
+                    let text = egui::RichText::new(term_view::drawable(&shown)).monospace().size(12.0).color(color);
                     ui.add(egui::Label::new(text).extend());
                 });
                 if long {
@@ -394,37 +400,6 @@ fn command_turn(ui: &mut Ui, id: egui::Id, name: &str, args: &str, output: &str)
                     }
                 }
             });
-    });
-}
-
-/// The `Used N tools` row, expanding to the list on click.
-fn tool_row(ui: &mut Ui, id: egui::Id, tools: &[Tool]) {
-    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    let mut label = String::from(if open { "⏷  " } else { "⏵  " });
-    label.push_str("Used ");
-    label.push_str(&tools.len().to_string());
-    label.push_str(if tools.len() == 1 { " tool" } else { " tools" });
-    let btn = egui::Button::new(egui::RichText::new(label).size(12.5).color(TEXT_2))
-        .fill(egui::Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0_f32, SEPARATOR));
-    if ui.add(btn).clicked() {
-        open = !open;
-        ui.data_mut(|d| d.insert_temp(id, open));
-    }
-    if open {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
-            ui.spacing_mut().interact_size.y = 20.0;
-            for t in tools {
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    ui.label(egui::RichText::new(&t.name).size(12.0).color(TEXT_2));
-                    let detail = egui::RichText::new(&t.detail).monospace().size(12.0).color(TEXT_3);
-                    ui.add(egui::Label::new(detail).truncate());
-                });
-            }
-        });
-    }
 }
 
 impl NukeApp {
@@ -501,9 +476,9 @@ impl NukeApp {
             centred(ui, "Earlier messages are in the terminal.".to_string());
         }
         match turns.first() {
-            Some(Turn::User { ts, .. }) | Some(Turn::Assistant { ts, .. }) | Some(Turn::Command { ts, .. }) => {
-                centred(ui, stamp(*ts))
-            }
+            Some(
+                Turn::User { ts, .. } | Turn::Assistant { ts, .. } | Turn::Command { ts, .. } | Turn::Compacted { ts, .. },
+            ) => centred(ui, stamp(*ts)),
             None => centred(ui, "No messages yet.".to_string()),
         }
         let mut show: Option<String> = None;
@@ -516,14 +491,18 @@ impl NukeApp {
                 }
             };
             match turn {
-                Turn::User { text, images, .. } => {
+                Turn::User { text, images, from_nuke, .. } => {
                     let (attached, body) = split_attachments(text);
                     for line in attached {
                         self.attachment_card(ui, line);
                     }
-                    user_bubble(ui, &body, *images);
+                    match from_nuke {
+                        true => steps::nuke_message(ui, &body),
+                        false => user_bubble(ui, &body, *images),
+                    }
                 }
-                Turn::Assistant { text, tools, board, files, .. } => {
+                Turn::Compacted { tokens, .. } => centred(ui, steps::compacted(*tokens)),
+                Turn::Assistant { parts, board, files, .. } => {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 10.0;
                         ui.horizontal(|ui| {
@@ -531,12 +510,14 @@ impl NukeApp {
                             avatar(ui, 'C', 20.0);
                             ui.label(egui::RichText::new(&name).font(theme::medium(13.0)).color(TEXT));
                         });
-                        if !tools.is_empty() {
-                            tool_row(ui, egui::Id::new(("tools", c.pid, i)), tools);
-                        }
-                        for t in text {
-                            if let Some(link) = markdown(ui, t, BODY_COLOR) {
-                                self.open_doc(ui.ctx(), &c.cwd, &link);
+                        for run in parts.chunk_by(|a, b| matches!((a, b), (Part::Tool(_), Part::Tool(_)))) {
+                            match run {
+                                [Part::Text(t)] => {
+                                    if let Some(link) = markdown(ui, t, BODY_COLOR) {
+                                        self.open_doc(ui.ctx(), &c.cwd, &link);
+                                    }
+                                }
+                                calls => self.steps(ui, &c.cwd, calls),
                             }
                         }
                         for file in files {
@@ -1056,7 +1037,7 @@ mod tests {
 
     #[test]
     fn a_message_older_than_the_kept_history_is_not_called_lost() {
-        let turns = [Turn::User { ts: 1000, text: "later".into(), images: 0 }];
+        let turns = [Turn::User { ts: 1000, text: "later".into(), images: 0, from_nuke: false }];
         assert!(scrolled_away(&turns, true, 500));
         assert!(!scrolled_away(&turns, false, 500), "nothing was dropped");
         assert!(!scrolled_away(&turns, true, 990), "sent about when the oldest kept turn was");

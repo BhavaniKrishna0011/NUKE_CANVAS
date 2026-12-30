@@ -1,6 +1,6 @@
 //! Who a `# hub` message goes to, and which parts of a session's chat belong to the hub.
 
-use crate::chat::{Tool, Turn};
+use crate::chat::{Part, Tool, Turn};
 use crate::proc_scan::{AgentStatus, ClaudeInfo};
 use std::collections::HashSet;
 
@@ -83,7 +83,7 @@ pub enum Item {
 }
 
 /// Nothing but talking to the room: safe to leave out of the session's chat.
-fn only_hub(tools: &[Tool]) -> bool {
+fn only_hub(tools: &[&Tool]) -> bool {
     tools.iter().all(|t| t.name.ends_with("__room_post") || t.name.ends_with("__room_read") || t.name == "ToolSearch")
 }
 
@@ -92,18 +92,36 @@ pub fn session_view(turns: &[Turn]) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     for turn in turns {
         match turn {
-            Turn::User { ts, text, images } => {
+            Turn::User { ts, text, images, from_nuke } => {
                 let text = text.split(HOW).next().unwrap_or(text).to_string();
-                out.push(Item::Turn(Turn::User { ts: *ts, text, images: *images }));
+                out.push(Item::Turn(Turn::User { ts: *ts, text, images: *images, from_nuke: *from_nuke }));
             }
-            Turn::Assistant { ts, text, tools, board, files } => {
-                let quiet = text.iter().any(|t| t.contains(QUIET));
-                let kept: Vec<String> = text.iter().map(|t| t.replace(QUIET, "").trim().to_string()).filter(|t| !t.is_empty()).collect();
+            Turn::Assistant { ts, parts, board, files } => {
+                let mut quiet = false;
+                let mut said = false;
+                let mut tools = Vec::new();
+                let mut kept = Vec::new();
+                for part in parts {
+                    match part {
+                        Part::Text(t) => {
+                            quiet |= t.contains(QUIET);
+                            let t = t.replace(QUIET, "").trim().to_string();
+                            if !t.is_empty() {
+                                said = true;
+                                kept.push(Part::Text(t));
+                            }
+                        }
+                        Part::Tool(t) => {
+                            tools.push(t);
+                            kept.push(part.clone());
+                        }
+                    }
+                }
                 let replied = tools.iter().any(|t| t.name.ends_with("__room_post"));
                 let asked = matches!(out.last(), Some(Item::Turn(Turn::User { text, .. })) if text.starts_with(TAG));
-                let pure = only_hub(tools) && board.is_empty() && files.is_empty();
+                let pure = only_hub(&tools) && board.is_empty() && files.is_empty();
                 // Hidden once dealt with: replied in the hub, or said it had nothing.
-                if asked && (replied || (quiet && kept.is_empty())) {
+                if asked && (replied || (quiet && !said)) {
                     out.pop();
                     if pure {
                         if replied {
@@ -111,18 +129,12 @@ pub fn session_view(turns: &[Turn]) -> Vec<Item> {
                         }
                         continue;
                     }
-                } else if quiet && kept.is_empty() && tools.is_empty() && board.is_empty() && files.is_empty() {
+                } else if quiet && kept.is_empty() && board.is_empty() && files.is_empty() {
                     continue;
                 }
-                out.push(Item::Turn(Turn::Assistant {
-                    ts: *ts,
-                    text: kept,
-                    tools: tools.clone(),
-                    board: board.clone(),
-                    files: files.clone(),
-                }));
+                out.push(Item::Turn(Turn::Assistant { ts: *ts, parts: kept, board: board.clone(), files: files.clone() }));
             }
-            Turn::Command { .. } => {
+            Turn::Command { .. } | Turn::Compacted { .. } => {
                 out.push(Item::Turn(turn.clone()));
             }
         }
@@ -135,14 +147,17 @@ mod tests {
     use super::*;
 
     fn asked() -> Turn {
-        Turn::User { ts: 1, text: outgoing("status?"), images: 0 }
+        Turn::User { ts: 1, text: outgoing("status?"), images: 0, from_nuke: true }
     }
 
     fn answer(text: &[&str], tools: &[&str]) -> Turn {
         Turn::Assistant {
             ts: 2,
-            text: text.iter().map(|t| t.to_string()).collect(),
-            tools: tools.iter().map(|n| Tool { name: n.to_string(), detail: String::new() }).collect(),
+            parts: tools
+                .iter()
+                .map(|n| Part::Tool(Tool { name: n.to_string(), ..Default::default() }))
+                .chain(text.iter().map(|t| Part::Text(t.to_string())))
+                .collect(),
             board: Vec::new(),
             files: Vec::new(),
         }
@@ -172,7 +187,8 @@ mod tests {
         assert_eq!(session_view(&[asked(), answer(&["All good."], &[])]).len(), 2);
         // Replied in the middle of other work: the question goes, the work stays.
         let view = session_view(&[asked(), answer(&["Built."], &["Bash", "mcp__nuke__room_post"])]);
-        assert!(matches!(&view[..], [Item::Turn(Turn::Assistant { text, .. })] if text == &["Built."]));
+        let [Item::Turn(Turn::Assistant { parts, .. })] = &view[..] else { panic!() };
+        assert!(matches!(&parts[..], [Part::Tool(_), Part::Tool(_), Part::Text(t)] if t == "Built."));
     }
 
     #[test]

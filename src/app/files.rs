@@ -113,24 +113,28 @@ pub(super) fn open(path: &Path) {
 }
 
 impl NukeApp {
-    pub(super) fn file_card(&mut self, ui: &mut Ui, cwd: &str, sent: &str) {
-        let ctx = ui.ctx().clone();
+    /// What is known about `path` so far; starts reading it the first time it is asked for.
+    pub(super) fn preview(&mut self, ctx: &egui::Context, path: &Path) -> &Preview {
         while let Ok(made) = self.previews.rx.try_recv() {
             let name = made.path.to_string_lossy().into_owned();
             let texture = made.image.map(|i| ctx.load_texture(name, i, Default::default()));
             self.previews.seen.insert(made.path, Preview::Ready { bytes: made.bytes, texture });
         }
-        let path = Path::new(cwd).join(sent);
-        if !self.previews.seen.contains_key(&path) {
-            self.previews.seen.insert(path.clone(), Preview::Loading);
-            let (tx, path, ctx) = (self.previews.tx.clone(), path.clone(), ctx.clone());
+        if !self.previews.seen.contains_key(path) {
+            self.previews.seen.insert(path.to_path_buf(), Preview::Loading);
+            let (tx, path, ctx) = (self.previews.tx.clone(), path.to_path_buf(), ctx.clone());
             thread::spawn(move || {
                 let _ = tx.send(make(path));
                 ctx.request_repaint();
             });
         }
+        &self.previews.seen[path]
+    }
+
+    pub(super) fn file_card(&mut self, ui: &mut Ui, cwd: &str, sent: &str) {
+        let path = Path::new(cwd).join(sent);
         let name = path.file_name().map_or_else(|| sent.to_string(), |n| n.to_string_lossy().into_owned());
-        let (detail, texture, there) = match &self.previews.seen[&path] {
+        let (detail, texture, there) = match self.preview(ui.ctx(), &path) {
             Preview::Loading => ("Reading…".to_string(), None, true),
             Preview::Ready { bytes: Some(b), texture } => (size_label(*b), texture.clone(), true),
             Preview::Ready { bytes: None, .. } => ("File not found".to_string(), None, false),

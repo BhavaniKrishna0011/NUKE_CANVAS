@@ -15,11 +15,37 @@ use std::time::Duration;
 /// Turns kept in memory and on screen; older ones stay in the terminal.
 pub const MAX_TURNS: usize = 200;
 const MAX_COMMAND_OUTPUT: usize = 8000;
+// The turn list is cloned on every change and one turn can hold hundreds of calls.
+const MAX_TOOL_INPUT: usize = 4000;
+const MAX_TOOL_OUTPUT: usize = 4000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tool {
+    pub id: String,
     pub name: String,
+    /// The input on one line.
     pub detail: String,
+    /// The agent's own words for the call, if it gave any.
+    pub description: String,
+    /// The command with its line breaks, or the file's path.
+    pub input: String,
+    pub output: String,
+    pub state: State,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum State {
+    #[default]
+    Running,
+    Done,
+    Failed,
+}
+
+/// One piece of a reply, in the order it happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    Tool(Tool),
 }
 
 /// A `SendMessage` call: one agent writing to another.
@@ -45,12 +71,13 @@ pub enum Turn {
         ts: i64,
         text: String,
         images: usize,
+        /// Typed into the NUKE app and delivered over its channel.
+        from_nuke: bool,
     },
     /// Everything the assistant did between two user messages.
     Assistant {
         ts: i64,
-        text: Vec<String>,
-        tools: Vec<Tool>,
+        parts: Vec<Part>,
         board: Vec<BoardAction>,
         /// Paths handed to `SendUserFile`, as written.
         files: Vec<String>,
@@ -62,6 +89,8 @@ pub enum Turn {
         args: String,
         output: String,
     },
+    /// The conversation was summarised to free up room.
+    Compacted { ts: i64, tokens: u64 },
 }
 
 #[derive(Default)]
@@ -92,6 +121,10 @@ impl Transcript {
             Some("user") => self.push_user(&obj, ts, flag("isMeta")),
             Some("assistant") => self.push_assistant(&obj, ts),
             Some("system") => {
+                if obj.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+                    let tokens = obj["compactMetadata"]["preTokens"].as_u64().unwrap_or(0);
+                    self.turns.push(Turn::Compacted { ts, tokens });
+                }
                 if obj.get("subtype").and_then(Value::as_str) == Some("local_command") {
                     if let Some(content) = obj.get("content").and_then(Value::as_str) {
                         self.push_command_content(content, ts);
@@ -125,13 +158,14 @@ impl Transcript {
         if let Some(items) = content.and_then(Value::as_array) {
             for it in items.iter().filter(|i| i["type"] == "tool_result") {
                 self.resolve_board_action(it);
+                self.finish_tool(it);
             }
         }
         let origin = obj.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str);
         // Channel messages may be meta records, so they are let through by their tag.
         let channel = content.and_then(Value::as_str).and_then(channel_body);
         if let Some(body) = channel {
-            self.turns.push(Turn::User { ts, text: body, images: 0 });
+            self.turns.push(Turn::User { ts, text: body, images: 0, from_nuke: true });
             return;
         }
         if meta || matches!(origin, Some("task-notification")) {
@@ -162,7 +196,10 @@ impl Transcript {
             _ => return,
         }
         let text = text.trim().to_string();
-        let text = channel_body(&text).unwrap_or(text);
+        let (text, from_nuke) = match channel_body(&text) {
+            Some(body) => (body, true),
+            None => (text, false),
+        };
         if self.push_command_content(&text, ts) {
             return;
         }
@@ -173,7 +210,7 @@ impl Transcript {
         if wrapper || (text.is_empty() && images == 0) {
             return;
         }
-        self.turns.push(Turn::User { ts, text, images });
+        self.turns.push(Turn::User { ts, text, images, from_nuke });
     }
 
     fn push_assistant(&mut self, obj: &Value, ts: i64) {
@@ -186,13 +223,17 @@ impl Transcript {
                     let t = it["text"].as_str().unwrap_or("").trim();
                     if !t.is_empty() {
                         let t = t.to_string();
-                        self.assistant_turn(ts, |text, _, _| text.push(t));
+                        self.assistant_turn(ts, |parts, _| parts.push(Part::Text(t)));
                     }
                 }
                 Some("tool_use") => {
                     let name = it["name"].as_str().unwrap_or("Tool").to_string();
                     let id = it["id"].as_str().unwrap_or("").to_string();
                     let detail = summarize(&it["input"]);
+                    let field = |k: &str| it["input"][k].as_str().unwrap_or("");
+                    let description = field("description").to_string();
+                    let input = ["command", "file_path"].iter().map(|k| field(k)).find(|s| !s.is_empty());
+                    let input = cap_chars(input.unwrap_or(&detail), MAX_TOOL_INPUT);
                     let is_image = name.ends_with("__board_post_image");
                     let posted = is_image || name.ends_with("__board_post_note");
                     let sent: Vec<String> = match name.as_str() {
@@ -213,11 +254,12 @@ impl Transcript {
                             self.relays.drain(0..extra);
                         }
                     }
-                    self.assistant_turn(ts, |_, tools, board| {
+                    self.assistant_turn(ts, |parts, board| {
                         if posted {
-                            board.push(BoardAction { tool_use_id: id, is_image, item_id: None });
+                            board.push(BoardAction { tool_use_id: id.clone(), is_image, item_id: None });
                         }
-                        tools.push(Tool { name, detail });
+                        let (output, state) = Default::default();
+                        parts.push(Part::Tool(Tool { id, name, detail, description, input, output, state }));
                     });
                     if let Some(Turn::Assistant { files, .. }) = self.turns.last_mut() {
                         files.extend(sent);
@@ -228,22 +270,34 @@ impl Transcript {
         }
     }
 
-    fn assistant_turn(&mut self, at: i64, add: impl FnOnce(&mut Vec<String>, &mut Vec<Tool>, &mut Vec<BoardAction>)) {
+    fn assistant_turn(&mut self, at: i64, add: impl FnOnce(&mut Vec<Part>, &mut Vec<BoardAction>)) {
         if !matches!(self.turns.last(), Some(Turn::Assistant { .. })) {
-            self.turns.push(Turn::Assistant { ts: at, text: Vec::new(), tools: Vec::new(), board: Vec::new(), files: Vec::new() });
+            self.turns.push(Turn::Assistant { ts: at, parts: Vec::new(), board: Vec::new(), files: Vec::new() });
         }
-        if let Some(Turn::Assistant { text, tools, board, .. }) = self.turns.last_mut() {
-            add(text, tools, board);
+        if let Some(Turn::Assistant { parts, board, .. }) = self.turns.last_mut() {
+            add(parts, board);
         }
+    }
+
+    /// Gives a call its output. Images in a result are left out.
+    fn finish_tool(&mut self, result: &Value) {
+        let Some(use_id) = result["tool_use_id"].as_str() else { return };
+        let tool = self.turns.iter_mut().rev().find_map(|turn| match turn {
+            Turn::Assistant { parts, .. } => parts.iter_mut().rev().find_map(|p| match p {
+                Part::Tool(t) if t.id == use_id => Some(t),
+                _ => None,
+            }),
+            _ => None,
+        });
+        let Some(tool) = tool else { return };
+        let failed = result["is_error"].as_bool() == Some(true);
+        tool.state = if failed { State::Failed } else { State::Done };
+        tool.output = cap_chars(strip_ansi(&result_text(&result["content"])).trim_end(), MAX_TOOL_OUTPUT);
     }
 
     fn resolve_board_action(&mut self, result: &Value) {
         let Some(use_id) = result["tool_use_id"].as_str() else { return };
-        let body = match &result["content"] {
-            Value::String(s) => s.clone(),
-            Value::Array(items) => items.iter().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join(" "),
-            _ => return,
-        };
+        let body = result_text(&result["content"]);
         for turn in self.turns.iter_mut().rev() {
             if let Turn::Assistant { board, .. } = turn {
                 if let Some(b) = board.iter_mut().find(|b| b.tool_use_id == use_id) {
@@ -281,6 +335,15 @@ impl Transcript {
             return true;
         }
         false
+    }
+}
+
+/// The text of a tool result, which is a string or a list of blocks.
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items.iter().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
     }
 }
 
@@ -499,6 +562,22 @@ mod tests {
     }
 
     #[test]
+    fn text_and_calls_stay_in_order_with_their_results() {
+        let turns = parse(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Looking."}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"false","description":"Try it"}}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"Read","input":{"file_path":"/x/5.png"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":[{"type":"text","text":"\u001b[31mno\u001b[0m"},{"type":"image"}]}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}"#,
+            r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"preTokens":96400}}"#,
+        ]);
+        let [Turn::Assistant { parts, .. }, Turn::Compacted { tokens: 96400, .. }] = &turns[..] else { panic!("{turns:?}") };
+        let [Part::Text(_), Part::Tool(a), Part::Tool(b), Part::Text(_)] = &parts[..] else { panic!("{parts:?}") };
+        assert_eq!((a.description.as_str(), a.output.as_str(), a.state), ("Try it", "no", State::Failed));
+        assert_eq!((b.input.as_str(), b.state), ("/x/5.png", State::Running));
+    }
+
+    #[test]
     fn sent_files_are_listed_on_the_turn() {
         let mut t = Transcript::default();
         t.push_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"SendUserFile","input":{"files":["a.mp4","/x/b.pdf"],"status":"normal"}}]}}"#);
@@ -519,10 +598,11 @@ mod tests {
         ]);
         assert_eq!(turns.len(), 3);
         assert!(matches!(&turns[0], Turn::User { text, .. } if text == "map the flow"));
-        let Turn::Assistant { text, tools, board, .. } = &turns[1] else { panic!() };
-        assert_eq!(text, &["Done.".to_string()]);
-        assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0].detail, "ls -la");
+        let Turn::Assistant { parts, board, .. } = &turns[1] else { panic!() };
+        let [Part::Tool(ls), Part::Tool(_), Part::Text(done)] = &parts[..] else { panic!("{parts:?}") };
+        assert_eq!(done, "Done.");
+        assert_eq!((ls.detail.as_str(), ls.input.as_str()), ("ls -la", "ls  -la"));
+        assert_eq!((ls.output.as_str(), ls.state), ("x", State::Done));
         assert_eq!(board[0].item_id.as_deref(), Some("note-ab12"));
     }
 
