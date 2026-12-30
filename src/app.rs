@@ -1353,6 +1353,39 @@ impl NukeApp {
         }
     }
 
+    /// Copies an image file onto the board, in view, and shows the board.
+    fn add_image_to_board(&mut self, path: &std::path::Path) {
+        let Ok((fname, url, iw, ih)) = board::copy_image_to_hub(path) else {
+            self.toast("Not added: that image could not be read.");
+            return;
+        };
+        let ratio = (360.0 / iw as f32).min(1.0);
+        let (w, h) = ((iw as f32 * ratio).max(80.0), (ih as f32 * ratio).max(60.0));
+        self.show_board();
+        let canvas = self.last_canvas_rect;
+        let middle = match canvas.is_finite() && canvas.is_positive() {
+            true => self.screen_to_world(canvas, canvas.center()),
+            false => Pos2::new(200.0, 200.0),
+        };
+        let at = free_spot(&self.items, Pos2::new((middle.x - w * 0.5).round(), (middle.y - h * 0.5).round()));
+        self.push_undo();
+        let id = board::new_id("img");
+        // Left unselected, so the item panel does not open over the chat.
+        self.items.push(BoardItem::Image {
+            id,
+            url,
+            filename: fname,
+            x: at.x,
+            y: at.y,
+            w: w.round(),
+            h: h.round(),
+            author: Some("you".into()),
+            used_by: Vec::new(),
+        });
+        self.save_board();
+        self.toast("Added to the board.");
+    }
+
     /// The image's texture once it has been decoded, off the UI thread.
     fn ensure_image_texture(&mut self, ctx: &egui::Context, item: &BoardItem) -> Option<TextureHandle> {
         let id = item.id();
@@ -3846,6 +3879,17 @@ impl eframe::App for NukeApp {
 }
 
 /// Long enough to read: two seconds at least, ten at most.
+/// `at`, moved down and right past any image already there, so added ones do not hide each other.
+fn free_spot(items: &[BoardItem], mut at: Pos2) -> Pos2 {
+    let taken = |at: Pos2| {
+        items.iter().any(|i| matches!(i, BoardItem::Image { x, y, .. } if (*x - at.x).abs() < 12.0 && (*y - at.y).abs() < 12.0))
+    };
+    while taken(at) {
+        at += Vec2::splat(24.0);
+    }
+    at
+}
+
 fn toast_duration(msg: &str) -> Duration {
     Duration::from_secs_f32((msg.chars().count() as f32 / 10.0).clamp(2.0, 10.0))
 }
@@ -5221,6 +5265,17 @@ mod tests {
         assert!(app.board_busy, "a save was queued");
         app.undo();
         assert_eq!(app.items, [note]);
+    }
+
+    #[test]
+    fn an_added_image_does_not_land_on_another() {
+        let image = |x: f32, y: f32| BoardItem::Image {
+            id: "img".into(), url: String::new(), filename: String::new(),
+            x, y, w: 100.0, h: 100.0, author: None, used_by: Vec::new(),
+        };
+        let items = [image(10.0, 10.0), image(34.0, 34.0)];
+        assert_eq!(free_spot(&items, Pos2::new(10.0, 10.0)), Pos2::new(58.0, 58.0));
+        assert_eq!(free_spot(&items, Pos2::new(300.0, 10.0)), Pos2::new(300.0, 10.0));
     }
 
     #[test]

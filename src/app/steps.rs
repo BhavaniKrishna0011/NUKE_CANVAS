@@ -248,6 +248,9 @@ impl NukeApp {
         if ui.add(image).on_hover_text("Open").clicked() {
             files::open(path);
         }
+        if ui.button("Add to board").clicked() {
+            self.add_image_to_board(path);
+        }
     }
 }
 

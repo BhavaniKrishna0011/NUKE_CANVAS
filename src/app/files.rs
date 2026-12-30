@@ -141,7 +141,8 @@ impl NukeApp {
         };
         // Videos play inside NUKE when libmpv is there.
         let plays = there && kind(&path) == Kind::Video && NukeApp::can_play();
-        let (mut place, mut external) = (None, false);
+        let picture = there && kind(&path) == Kind::Image;
+        let (mut place, mut external, mut add) = (None, false, false);
         egui::Frame::none()
             .fill(SURFACE)
             .stroke(Stroke::new(1.0_f32, SEPARATOR))
@@ -164,7 +165,8 @@ impl NukeApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.set_width(ui.available_width() - if plays { 130.0 } else { 110.0 });
+                        let buttons = if plays { 130.0 } else if picture { 200.0 } else { 110.0 };
+                        ui.set_width(ui.available_width() - buttons);
                         ui.add(egui::Label::new(egui::RichText::new(name).font(theme::medium(13.0)).color(TEXT)).truncate());
                         ui.label(egui::RichText::new(detail).size(12.0).color(TEXT_2));
                     });
@@ -191,9 +193,15 @@ impl NukeApp {
                         if there && ui.button(label).clicked() {
                             external = true;
                         }
+                        if picture && ui.button("Add to board").clicked() {
+                            add = true;
+                        }
                     }
                 });
             });
+        if add {
+            self.add_image_to_board(&path);
+        }
         if let Some(place) = place {
             self.play_video(ui.ctx(), &path, place);
         } else if external {
