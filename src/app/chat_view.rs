@@ -497,8 +497,9 @@ impl NukeApp {
                         self.attachment_card(ui, line);
                     }
                     match from_nuke {
-                        true => steps::nuke_message(ui, &body),
-                        false => user_bubble(ui, &body, *images),
+                        // An image can be sent with no words.
+                        true if !body.is_empty() => steps::nuke_message(ui, &body),
+                        _ => user_bubble(ui, &body, *images),
                     }
                 }
                 Turn::Compacted { tokens, .. } => centred(ui, steps::compacted(*tokens)),

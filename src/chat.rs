@@ -16,8 +16,8 @@ use std::time::Duration;
 pub const MAX_TURNS: usize = 200;
 const MAX_COMMAND_OUTPUT: usize = 8000;
 // The turn list is cloned on every change and one turn can hold hundreds of calls.
-const MAX_TOOL_INPUT: usize = 4000;
-const MAX_TOOL_OUTPUT: usize = 4000;
+const MAX_TOOL_INPUT: usize = 16_000;
+const MAX_TOOL_OUTPUT: usize = 8000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tool {
@@ -45,7 +45,8 @@ pub enum State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
     Text(String),
-    Tool(Tool),
+    /// Shared: the turn list is copied far more often than a call changes.
+    Tool(Arc<Tool>),
 }
 
 /// A `SendMessage` call: one agent writing to another.
@@ -233,7 +234,7 @@ impl Transcript {
                     let field = |k: &str| it["input"][k].as_str().unwrap_or("");
                     let description = field("description").to_string();
                     let input = ["command", "file_path"].iter().map(|k| field(k)).find(|s| !s.is_empty());
-                    let input = cap_chars(input.unwrap_or(&detail), MAX_TOOL_INPUT);
+                    let input = cut_middle(input.unwrap_or(&detail), MAX_TOOL_INPUT);
                     let is_image = name.ends_with("__board_post_image");
                     let posted = is_image || name.ends_with("__board_post_note");
                     let sent: Vec<String> = match name.as_str() {
@@ -259,7 +260,7 @@ impl Transcript {
                             board.push(BoardAction { tool_use_id: id.clone(), is_image, item_id: None });
                         }
                         let (output, state) = Default::default();
-                        parts.push(Part::Tool(Tool { id, name, detail, description, input, output, state }));
+                        parts.push(Part::Tool(Arc::new(Tool { id, name, detail, description, input, output, state })));
                     });
                     if let Some(Turn::Assistant { files, .. }) = self.turns.last_mut() {
                         files.extend(sent);
@@ -284,7 +285,7 @@ impl Transcript {
         let Some(use_id) = result["tool_use_id"].as_str() else { return };
         let tool = self.turns.iter_mut().rev().find_map(|turn| match turn {
             Turn::Assistant { parts, .. } => parts.iter_mut().rev().find_map(|p| match p {
-                Part::Tool(t) if t.id == use_id => Some(t),
+                Part::Tool(t) if t.id == use_id => Some(Arc::make_mut(t)),
                 _ => None,
             }),
             _ => None,
@@ -292,7 +293,7 @@ impl Transcript {
         let Some(tool) = tool else { return };
         let failed = result["is_error"].as_bool() == Some(true);
         tool.state = if failed { State::Failed } else { State::Done };
-        tool.output = cap_chars(strip_ansi(&result_text(&result["content"])).trim_end(), MAX_TOOL_OUTPUT);
+        tool.output = cut_middle(strip_ansi(&result_text(&result["content"])).trim_end(), MAX_TOOL_OUTPUT);
     }
 
     fn resolve_board_action(&mut self, result: &Value) {
@@ -406,6 +407,17 @@ fn cap_chars(s: &str, max: usize) -> String {
         Some((idx, _)) => s[..idx].to_string(),
         None => s.to_string(),
     }
+}
+
+/// Keeps both ends, since a long run's result is in its last lines, and says what went.
+fn cut_middle(s: &str, max: usize) -> String {
+    let total = s.chars().count();
+    if total <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max / 2).collect();
+    let tail: String = s.chars().skip(total - max / 2).collect();
+    format!("{head}\n… {} characters cut …\n{tail}", total - max / 2 * 2)
 }
 
 /// The body of a `<channel source="nuke" ...>` record.
@@ -575,6 +587,15 @@ mod tests {
         let [Part::Text(_), Part::Tool(a), Part::Tool(b), Part::Text(_)] = &parts[..] else { panic!("{parts:?}") };
         assert_eq!((a.description.as_str(), a.output.as_str(), a.state), ("Try it", "no", State::Failed));
         assert_eq!((b.input.as_str(), b.state), ("/x/5.png", State::Running));
+    }
+
+    #[test]
+    fn a_long_output_keeps_both_ends_and_says_what_went() {
+        let long = ["start", &"x".repeat(MAX_TOOL_OUTPUT), "the result"].concat();
+        let cut = cut_middle(&long, MAX_TOOL_OUTPUT);
+        assert!(cut.starts_with("start") && cut.ends_with("the result"), "{cut}");
+        assert!(cut.contains("… 15 characters cut …"));
+        assert_eq!(cut_middle("short é", 7), "short é");
     }
 
     #[test]

@@ -145,7 +145,7 @@ fn command_box(ui: &mut Ui, command: &str) {
 impl NukeApp {
     /// A run of calls made one after another.
     pub(super) fn steps(&mut self, ui: &mut Ui, cwd: &str, run: &[Part]) {
-        let tools: Vec<&Tool> = run.iter().filter_map(|p| if let Part::Tool(t) = p { Some(t) } else { None }).collect();
+        let tools: Vec<&Tool> = run.iter().filter_map(|p| if let Part::Tool(t) = p { Some(t.as_ref()) } else { None }).collect();
         let Some(first) = tools.first() else { return };
         // Keyed by the call, which stays put when old turns are dropped.
         let id = egui::Id::new(("steps", &first.id));

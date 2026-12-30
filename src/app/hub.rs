@@ -112,7 +112,7 @@ pub fn session_view(turns: &[Turn]) -> Vec<Item> {
                             }
                         }
                         Part::Tool(t) => {
-                            tools.push(t);
+                            tools.push(t.as_ref());
                             kept.push(part.clone());
                         }
                     }
@@ -155,7 +155,7 @@ mod tests {
             ts: 2,
             parts: tools
                 .iter()
-                .map(|n| Part::Tool(Tool { name: n.to_string(), ..Default::default() }))
+                .map(|n| Part::Tool(Tool { name: n.to_string(), ..Default::default() }.into()))
                 .chain(text.iter().map(|t| Part::Text(t.to_string())))
                 .collect(),
             board: Vec::new(),
