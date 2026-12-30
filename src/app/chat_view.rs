@@ -100,6 +100,24 @@ fn stamp(ts: i64) -> String {
     }
 }
 
+/// egui places the message box by its height in the frame before, and the chat scrolls a
+/// frame after that, so a new line made both jump. A change is drawn twice more, unshown,
+/// before anything reaches the screen.
+fn keep_still(ui: &Ui, height: f32) {
+    const PASSES: usize = 3;
+    ui.ctx().options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(PASSES).unwrap_or(o.max_passes));
+    let id = egui::Id::new("composer_height");
+    let (last, mut again) = ui.data(|d| d.get_temp::<(f32, usize)>(id)).unwrap_or((height, 0));
+    if (height - last).abs() > 0.5 {
+        again = PASSES - 1;
+    }
+    if again > 0 {
+        ui.ctx().request_discard("the message box changed height");
+        again -= 1;
+    }
+    ui.data_mut(|d| d.insert_temp(id, (height, again)));
+}
+
 /// Centres a column of at most `COLUMN` px with `pad` either side.
 pub(super) fn column<R>(ui: &mut Ui, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     let width = (ui.available_width() - pad * 2.0).clamp(120.0, COLUMN);
@@ -448,10 +466,11 @@ impl NukeApp {
             });
             return;
         };
-        egui::TopBottomPanel::bottom("composer")
+        let composer = egui::TopBottomPanel::bottom("composer")
             .show_separator_line(false)
             .frame(egui::Frame::none().fill(BG_CHAT).inner_margin(Margin { left: 0.0, right: 0.0, top: 16.0, bottom: 24.0 }))
             .show_inside(ui, |ui| column(ui, 32.0, |ui| self.composer(ui, &c)));
+        keep_still(ui, composer.response.rect.height());
         egui::ScrollArea::vertical()
             .id_salt(("chat", c.pid))
             .auto_shrink(false)
@@ -1042,5 +1061,35 @@ mod tests {
         assert!(scrolled_away(&turns, true, 500));
         assert!(!scrolled_away(&turns, false, 500), "nothing was dropped");
         assert!(!scrolled_away(&turns, true, 990), "sent about when the oldest kept turn was");
+    }
+
+    #[test]
+    fn the_chat_stays_against_the_box_in_the_first_frame_it_grows() {
+        let ctx = egui::Context::default();
+        // The space between the chat's last line and the box under it, in the frame shown.
+        let gap = |lines: f32| {
+            let mut seen = (0.0, 0.0);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0));
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let boxed = egui::TopBottomPanel::bottom("composer")
+                        .show_separator_line(false)
+                        .show_inside(ui, |ui| ui.allocate_space(Vec2::new(100.0, 20.0 * lines)));
+                    keep_still(ui, boxed.response.rect.height());
+                    egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+                        let chat = ui.allocate_space(Vec2::new(100.0, 1000.0)).1;
+                        seen = (boxed.response.rect.top() - chat.bottom(), boxed.response.rect.bottom());
+                    });
+                });
+            });
+            seen
+        };
+        for _ in 0..4 {
+            gap(1.0);
+        }
+        let settled = gap(1.0);
+        assert_eq!(gap(3.0), settled, "grew");
+        assert_eq!(gap(2.0), settled, "shrank");
     }
 }
