@@ -66,6 +66,7 @@ Claude Code asks you to confirm this once at start-up. Limits:
 - `+ Claude` with **Live chat from NUKE** ticked (the default) does this for you: it runs Claude in a detached tmux session (needs `tmux`; `tmux -L nuke ls` lists them) and **presses Enter on that warning itself**, only when the screen shows it for `server:nuke` alone. Any other question is left for you, through **Open in Terminal**. Unticked, it launches with `--bg` as before. The same box in **History** reopens a saved conversation that way; unticked, it resumes in Kitty. A conversation that is still running has to be closed first.
 
 ### Good to know
+- Skills: put a folder with a `SKILL.md` (or a link to one) in `~/NUKE/hub/skills`, and every session can read it with the `skill` tool.
 - `NUKE_HUB_DIR` points the app and `nuke-mcp` at another hub folder, for trying things out.
 - Do not run an older NUKE on the same hub: it does not lock the board files and drops the author fields when it saves.
 - Messages between agents are read from the sending session's transcript. A message sent with no matching running session is not shown.

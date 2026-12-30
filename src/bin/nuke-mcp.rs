@@ -43,6 +43,46 @@ fn fail(s: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(s)])
 }
 
+/// Skills live in `skills/<name>/SKILL.md` under the hub; a skill may be a link to a folder elsewhere.
+fn skills_in(hub: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(hub.join("skills"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("SKILL.md").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn skill_in(hub: &Path, name: Option<&str>, file: Option<&str>) -> Result<String, String> {
+    let names = skills_in(hub);
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        if names.is_empty() {
+            return Ok("There are no skills yet.".into());
+        }
+        let about = |n: &String| {
+            let raw = std::fs::read_to_string(hub.join("skills").join(n).join("SKILL.md")).unwrap_or_default();
+            let line = raw.lines().find_map(|l| l.strip_prefix("description:")).unwrap_or_default();
+            format!("- {n}: {}", line.trim())
+        };
+        return Ok(names.iter().map(about).collect::<Vec<_>>().join("\n"));
+    };
+    // Only a listed name is joined to the path, and the file must stay inside that skill.
+    if !names.iter().any(|n| n == name) {
+        return Err(format!("There is no skill called {name}. Skills: {}", names.join(", ")));
+    }
+    let folder = hub.join("skills").join(name).canonicalize().map_err(|e| e.to_string())?;
+    let file = file.unwrap_or("SKILL.md");
+    let path = folder.join(file).canonicalize().map_err(|_| format!("{name} has no file {file}."))?;
+    if !path.starts_with(&folder) {
+        return Err(format!("{file} is outside the skill."));
+    }
+    let body = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    Ok(format!("Folder: {}\n\n{body}", folder.display()))
+}
+
 /// Where a new item goes when no position is given: under everything, at the left edge.
 fn below(items: &[BoardItem]) -> (f32, f32) {
     let corners: Vec<(f32, f32)> = items
@@ -187,6 +227,14 @@ struct ShowArg {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct KeyArg {
     key: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SkillArg {
+    /// Which skill to read. Leave out to list them.
+    name: Option<String>,
+    /// Another file of that skill, such as references/materials.md. Defaults to SKILL.md.
+    file: Option<String>,
 }
 
 impl ShowArg {
@@ -458,6 +506,15 @@ impl Hub {
             Err(e) => fail(e),
         }
     }
+
+    #[tool(description = "Read a skill the person keeps in NUKE: tested know-how, such as building realistic 3D worlds in Blender. \
+        Without a name it lists them.")]
+    fn skill(&self, Parameters(a): Parameters<SkillArg>) -> CallToolResult {
+        match skill_in(&board::hub_dir(), a.name.as_deref(), a.file.as_deref()) {
+            Ok(s) => text(s),
+            Err(e) => fail(e),
+        }
+    }
 }
 
 #[tool_handler]
@@ -477,7 +534,8 @@ impl ServerHandler for Hub {
                  For any job that takes more than a couple of minutes, such as a render, build or download, show a \
                  progress card and give it a `source` file or localhost URL so it updates itself; `dismiss` it when \
                  it no longer matters. When you need the person to pick between a few options, show a choice card; their click \
-                 arrives as a message starting [card].",
+                 arrives as a message starting [card].\
+                 \nThe `skill` tool holds know-how the person has saved, including how to build 3D worlds; check it before such work.",
             )
     }
 
@@ -535,5 +593,23 @@ mod tests {
     fn sessions_are_told_to_show_cards_for_long_jobs() {
         let said = Hub { who: caller }.get_info().instructions.unwrap_or_default();
         assert!(said.contains("`show`") && said.contains("`source`"), "{said}");
+    }
+
+    #[test]
+    fn skills_are_listed_and_read_but_never_from_outside() {
+        let hub = std::env::temp_dir().join(format!("nuke-skills-{}", std::process::id()));
+        let one = hub.join("skills/worlds");
+        std::fs::create_dir_all(one.join("references")).unwrap();
+        std::fs::write(one.join("SKILL.md"), "---\nname: worlds\ndescription: Build worlds.\n---\nStart here.").unwrap();
+        std::fs::write(one.join("references/sand.md"), "ripples").unwrap();
+        std::fs::write(hub.join("secret.txt"), "no").unwrap();
+        assert_eq!(skill_in(&hub, None, None).unwrap(), "- worlds: Build worlds.");
+        assert!(skill_in(&hub, Some("worlds"), None).unwrap().ends_with("Start here."));
+        assert!(skill_in(&hub, Some("worlds"), Some("references/sand.md")).unwrap().ends_with("ripples"));
+        assert!(skill_in(&hub, Some("worlds"), Some("../../secret.txt")).is_err());
+        assert!(skill_in(&hub, Some("../skills/worlds"), None).is_err());
+        assert!(skill_in(&hub, Some("missing"), None).is_err());
+        assert_eq!(skill_in(&hub.join("empty"), None, None).unwrap(), "There are no skills yet.");
+        std::fs::remove_dir_all(&hub).unwrap();
     }
 }
