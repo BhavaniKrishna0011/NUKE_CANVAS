@@ -108,7 +108,7 @@ fn spoken(turns: &[Turn]) -> usize {
 /// egui places the message box by its height in the frame before, and the chat scrolls a
 /// frame after that, so a new line made both jump. A change is drawn twice more, unshown,
 /// before anything reaches the screen.
-fn keep_still(ui: &Ui, height: f32) {
+pub(super) fn keep_still(ui: &Ui, height: f32) {
     const PASSES: usize = 3;
     ui.ctx().options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(PASSES).unwrap_or(o.max_passes));
     let id = egui::Id::new("composer_height");

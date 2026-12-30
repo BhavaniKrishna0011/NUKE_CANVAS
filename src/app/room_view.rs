@@ -1,7 +1,7 @@
 //! `#hub`: the shared room, agent-to-agent rows, and the message lines on the board.
 
 use super::hub;
-use super::chat_view::{avatar, column, markdown};
+use super::chat_view::{avatar, column, keep_still, markdown};
 use super::icons::{self, Icon};
 use super::{board_io, short_name, NukeApp};
 use crate::proc_scan::ClaudeInfo;
@@ -75,10 +75,11 @@ impl NukeApp {
 
     pub(super) fn draw_room(&mut self, ui: &mut Ui) {
         self.room_seen = self.room.len();
-        egui::TopBottomPanel::bottom("room_composer")
+        let composer = egui::TopBottomPanel::bottom("room_composer")
             .show_separator_line(false)
             .frame(egui::Frame::none().fill(BG_CHAT).inner_margin(Margin { left: 0.0, right: 0.0, top: 16.0, bottom: 24.0 }))
             .show_inside(ui, |ui| column(ui, 32.0, |ui| self.room_box(ui)));
+        keep_still(ui, composer.response.rect.height());
         egui::ScrollArea::vertical()
             .id_salt("room")
             .auto_shrink(false)
