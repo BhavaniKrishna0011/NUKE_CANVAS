@@ -9,14 +9,17 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
   build:
+    needs: test
+    # Built on the older system so the programs also run there.
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev tmux ffmpeg libmpv-dev
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Package
         run: |
