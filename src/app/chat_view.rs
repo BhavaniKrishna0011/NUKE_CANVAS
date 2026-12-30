@@ -100,6 +100,11 @@ fn stamp(ts: i64) -> String {
     }
 }
 
+/// Messages, replies and calls so far; it grows when something new is said.
+fn spoken(turns: &[Turn]) -> usize {
+    turns.iter().map(|t| if let Turn::Assistant { parts, .. } = t { parts.len() } else { 1 }).sum()
+}
+
 /// egui places the message box by its height in the frame before, and the chat scrolls a
 /// frame after that, so a new line made both jump. A change is drawn twice more, unshown,
 /// before anything reaches the screen.
@@ -471,7 +476,12 @@ impl NukeApp {
             .frame(egui::Frame::none().fill(BG_CHAT).inner_margin(Margin { left: 0.0, right: 0.0, top: 16.0, bottom: 24.0 }))
             .show_inside(ui, |ui| column(ui, 32.0, |ui| self.composer(ui, &c)));
         keep_still(ui, composer.response.rect.height());
-        egui::ScrollArea::vertical()
+        // How much had been said when the newest was last on screen.
+        let seen = egui::Id::new(("seen", c.pid));
+        let jump = seen.with("jump");
+        let go = ui.data_mut(|d| d.remove_temp::<bool>(jump)).unwrap_or(false);
+        let said = spoken(&self.chat_turns);
+        let area = egui::ScrollArea::vertical()
             .id_salt(("chat", c.pid))
             .auto_shrink(false)
             .stick_to_bottom(true)
@@ -479,7 +489,28 @@ impl NukeApp {
                 ui.add_space(28.0);
                 column(ui, 32.0, |ui| self.messages(ui, &c));
                 ui.add_space(8.0);
+                if go {
+                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+                }
             });
+        let below = area.content_size.y - area.state.offset.y - area.inner_rect.height();
+        if below < 40.0 {
+            ui.data_mut(|d| d.insert_temp(seen, said));
+            return;
+        }
+        let new = ui.data(|d| d.get_temp::<usize>(seen)).is_some_and(|before| said > before);
+        let label = if new { "New messages  ⏷" } else { "Latest  ⏷" };
+        let text = egui::RichText::new(label).size(12.5).color(if new { theme::ON_ACCENT } else { TEXT });
+        let size = Vec2::new(if new { 140.0 } else { 90.0 }, 30.0);
+        let at = egui::pos2(area.inner_rect.center().x, area.inner_rect.bottom() - 24.0);
+        let button = egui::Button::new(text)
+            .fill(if new { ACCENT } else { SURFACE })
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .rounding(Rounding::same(15.0));
+        if ui.put(Rect::from_center_size(at, size), button).clicked() {
+            ui.data_mut(|d| d.insert_temp(jump, true));
+            ui.ctx().request_repaint();
+        }
     }
 
     fn messages(&mut self, ui: &mut Ui, c: &ClaudeInfo) {

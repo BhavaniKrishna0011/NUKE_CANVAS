@@ -29,6 +29,8 @@ pub struct Tool {
     pub description: String,
     /// The command with its line breaks, or the file's path.
     pub input: String,
+    /// For a call that writes a file: the text it replaced and the text it put there.
+    pub change: Option<(String, String)>,
     pub output: String,
     pub state: State,
 }
@@ -259,8 +261,15 @@ impl Transcript {
                         if posted {
                             board.push(BoardAction { tool_use_id: id.clone(), is_image, item_id: None });
                         }
-                        let (output, state) = Default::default();
-                        parts.push(Part::Tool(Arc::new(Tool { id, name, detail, description, input, output, state })));
+                        let side = |k: &str| cut_middle(it["input"][k].as_str().unwrap_or(""), MAX_TOOL_INPUT);
+                    let change = match name.as_str() {
+                        "Edit" => Some((side("old_string"), side("new_string"))),
+                        "Write" => Some((String::new(), side("content"))),
+                        _ => None,
+                    };
+                    let (output, state) = Default::default();
+                        let tool = Tool { id, name, detail, description, input, change, output, state };
+                        parts.push(Part::Tool(Arc::new(tool)));
                     });
                     if let Some(Turn::Assistant { files, .. }) = self.turns.last_mut() {
                         files.extend(sent);
@@ -596,6 +605,14 @@ mod tests {
         assert!(cut.starts_with("start") && cut.ends_with("the result"), "{cut}");
         assert!(cut.contains("… 15 characters cut …"));
         assert_eq!(cut_middle("short é", 7), "short é");
+    }
+
+    #[test]
+    fn an_edit_keeps_both_sides() {
+        let turns = parse(&[r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e","name":"Edit","input":{"file_path":"/a.rs","old_string":"one","new_string":"two"}}]}}"#]);
+        let [Turn::Assistant { parts, .. }] = &turns[..] else { panic!() };
+        let [Part::Tool(t)] = &parts[..] else { panic!() };
+        assert_eq!(t.change, Some(("one".to_string(), "two".to_string())));
     }
 
     #[test]

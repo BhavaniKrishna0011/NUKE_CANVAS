@@ -14,6 +14,9 @@ const KEYWORD: Color32 = Color32::from_rgb(0xc5, 0x8a, 0xf9);
 const STRING: Color32 = Color32::from_rgb(0x98, 0xd9, 0x8a);
 const VARIABLE: Color32 = Color32::from_rgb(0xf0, 0xa9, 0x5a);
 const NUMBER: Color32 = Color32::from_rgb(0x6f, 0xd8, 0xe0);
+const GONE: Color32 = Color32::from_rgb(0xff, 0x9d, 0x94);
+const GONE_BG: Color32 = Color32::from_rgb(0x3a, 0x20, 0x22);
+const ADDED_BG: Color32 = Color32::from_rgb(0x1c, 0x33, 0x24);
 
 /// "Ran 2 commands, read 5 files".
 fn summary(tools: &[&Tool]) -> String {
@@ -80,6 +83,94 @@ fn highlight(command: &str) -> Vec<(&str, Color32)> {
         rest = &rest[len..];
     }
     out
+}
+
+/// What became of a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    Kept,
+    Removed,
+    Added,
+}
+
+/// Past this many lines on either side the two are shown whole, one after the other.
+const DIFF_LINES: usize = 600;
+/// Unchanged lines shown either side of a change.
+const CONTEXT: usize = 3;
+
+/// The lines of `old` turning into `new`, by their longest common run of lines.
+fn diff<'a>(old: &'a str, new: &'a str) -> Vec<(Line, &'a str)> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    if a.len() > DIFF_LINES || b.len() > DIFF_LINES {
+        let removed = a.into_iter().map(|l| (Line::Removed, l));
+        return removed.chain(b.into_iter().map(|l| (Line::Added, l))).collect();
+    }
+    // common[i][j]: how many lines a[i..] and b[j..] share, in order.
+    let mut common = vec![vec![0u16; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            common[i][j] = if a[i] == b[j] { common[i + 1][j + 1] + 1 } else { common[i + 1][j].max(common[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            out.push((Line::Kept, a[i]));
+            (i, j) = (i + 1, j + 1);
+        } else if i < a.len() && (j == b.len() || common[i + 1][j] >= common[i][j + 1]) {
+            out.push((Line::Removed, a[i]));
+            i += 1;
+        } else {
+            out.push((Line::Added, b[j]));
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Red for what went, green for what came; long unchanged stretches are folded away.
+fn change_box(ui: &mut Ui, id: egui::Id, old: &str, new: &str) {
+    const PREVIEW: usize = 40;
+    let lines = diff(old, new);
+    let near = |i: usize| {
+        let around = i.saturating_sub(CONTEXT)..(i + CONTEXT + 1).min(lines.len());
+        lines[around].iter().any(|(kind, _)| *kind != Line::Kept)
+    };
+    let mut shown: Vec<Option<(Line, &str)>> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if near(i) {
+            shown.push(Some(*line));
+        } else if shown.last() != Some(&None) {
+            shown.push(None);
+        }
+    }
+    let all = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let count = if all { shown.len() } else { shown.len().min(PREVIEW) };
+    let mut job = LayoutJob::default();
+    for (n, line) in shown[..count].iter().enumerate() {
+        let (mark, text, color, background) = match line {
+            None => (" ", "⋯", TEXT_3, Color32::TRANSPARENT),
+            Some((Line::Kept, t)) => (" ", *t, TEXT_2, Color32::TRANSPARENT),
+            Some((Line::Removed, t)) => ("-", *t, GONE, GONE_BG),
+            Some((Line::Added, t)) => ("+", *t, STRING, ADDED_BG),
+        };
+        let style = TextFormat { font_id: FontId::monospace(12.0), color, background, ..Default::default() };
+        let end = if n + 1 < count { "\n" } else { "" };
+        job.append(&format!("{mark} {text}{end}"), 0.0, style);
+    }
+    card().inner_margin(Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        // Wrapped, so a change at the end of a long line is not off to the side.
+        job.wrap.max_width = ui.available_width();
+        ui.add(egui::Label::new(job));
+        if shown.len() > PREVIEW {
+            let label = if all { "Show less" } else { "Show all" };
+            let text = egui::RichText::new(label).size(12.0).color(theme::LINK_TEXT_ACCENT);
+            if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                ui.data_mut(|d| d.insert_temp(id, !all));
+            }
+        }
+    });
 }
 
 fn is_picture(path: &str) -> bool {
@@ -218,11 +309,16 @@ impl NukeApp {
             self.opened_picture(ui, &path);
         } else if tool.name == "Bash" {
             command_box(ui, &tool.input);
+        } else if let Some((old, new)) = &tool.change {
+            ui.add(egui::Label::new(egui::RichText::new(&tool.input).monospace().size(12.0).color(TEXT)).wrap());
+            change_box(ui, id.with("change"), old, new);
         } else {
             ui.add(egui::Label::new(egui::RichText::new(&tool.input).monospace().size(12.0).color(TEXT)).wrap());
         }
         let color = if tool.state == State::Failed { WAIT_TEXT } else { TEXT_2 };
         match (tool.output.is_empty(), tool.state) {
+            // A finished edit's output only says that it worked, which the change shows.
+            _ if tool.change.is_some() && tool.state == State::Done => {}
             (false, _) => output_block(ui, id.with("output"), &tool.output, color),
             (true, State::Running) => {}
             (true, _) if tool.name == "Read" => {}
@@ -265,6 +361,14 @@ mod tests {
         assert_eq!(summary(&[&a, &a, &b]), "Ran 2 commands, read 1 file");
         assert_eq!(summary(&[&b, &c]), "Read 1 file, used 1 tool");
         assert_eq!(compacted(96_400), "Compacted session · from 96.4K tokens");
+    }
+
+    #[test]
+    fn a_change_shows_only_the_lines_that_differ() {
+        use Line::{Added, Kept, Removed};
+        let got = diff("a\nb\nc\nd", "a\nB\nc\nd\ne");
+        assert_eq!(got, [(Kept, "a"), (Removed, "b"), (Added, "B"), (Kept, "c"), (Kept, "d"), (Added, "e")]);
+        assert_eq!(diff("", "new"), [(Added, "new")]);
     }
 
     #[test]

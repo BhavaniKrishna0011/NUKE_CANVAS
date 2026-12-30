@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::SystemTime;
 
 const THUMB: u32 = 640;
 
@@ -46,6 +47,8 @@ pub enum Preview {
 
 pub struct Previews {
     seen: HashMap<PathBuf, Preview>,
+    /// When each file had last changed as it was read, so a rewritten one is read again.
+    read_at: HashMap<PathBuf, Option<SystemTime>>,
     tx: Sender<Made>,
     rx: Receiver<Made>,
 }
@@ -53,7 +56,7 @@ pub struct Previews {
 impl Default for Previews {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { seen: HashMap::new(), tx, rx }
+        Self { seen: HashMap::new(), read_at: HashMap::new(), tx, rx }
     }
 }
 
@@ -120,8 +123,11 @@ impl NukeApp {
             let texture = made.image.map(|i| ctx.load_texture(name, i, Default::default()));
             self.previews.seen.insert(made.path, Preview::Ready { bytes: made.bytes, texture });
         }
-        if !self.previews.seen.contains_key(path) {
-            self.previews.seen.insert(path.to_path_buf(), Preview::Loading);
+        let changed = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if self.previews.read_at.get(path) != Some(&changed) {
+            self.previews.read_at.insert(path.to_path_buf(), changed);
+            // The old picture stays up while the new one is read.
+            self.previews.seen.entry(path.to_path_buf()).or_insert(Preview::Loading);
             let (tx, path, ctx) = (self.previews.tx.clone(), path.to_path_buf(), ctx.clone());
             thread::spawn(move || {
                 let _ = tx.send(make(path));
