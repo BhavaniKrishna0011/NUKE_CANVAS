@@ -397,6 +397,8 @@ pub struct NukeApp {
     cards_rx: Receiver<Vec<cards_view::Shown>>,
     /// Where each card sits, in canvas coordinates.
     card_rects: HashMap<String, Rect>,
+    /// How big each card was when last drawn, so arranging does not rely on an estimate.
+    card_sizes: HashMap<String, Vec2>,
     /// The view has been fitted once to include cards.
     cards_fitted: bool,
     /// The first read of the cards has arrived.
@@ -565,6 +567,7 @@ impl NukeApp {
             message_lines: false,
             cards: Vec::new(),
             card_rects: HashMap::new(),
+            card_sizes: HashMap::new(),
             cards_fitted: false,
             cards_loaded: false,
             previews: Default::default(),
@@ -1112,63 +1115,79 @@ impl NukeApp {
         node_id.to_string()
     }
 
+    /// Puts every node somewhere and remembers it, so nothing moves once it has been seen.
+    /// A saved place wins; a new node takes free room beside what it hangs from.
+    /// `force` forgets where nodes are now, keeping only what is saved.
     fn auto_layout(&mut self, force: bool) {
-        let placed: HashSet<String> =
-            if force { HashSet::new() } else { self.node_positions.keys().cloned().collect() };
-        let col_x = [24.0, 200.0, 460.0];
-        let gap_y = 56.0;
-
-        let mid_ids: Vec<String> = self
+        const ROOT_X: f32 = 24.0;
+        const SESSION_X: f32 = 200.0;
+        const BESIDE: f32 = 56.0;
+        const BLOCK_GAP: f32 = 24.0;
+        if force {
+            self.node_positions.clear();
+        }
+        let nodes: Vec<(String, Option<String>, bool, Vec2)> = self
             .graph_nodes
             .iter()
-            .filter(|n| matches!(n.kind, NodeKind::Claude(_) | NodeKind::AgyOrphan(_)))
-            .map(|n| n.id.clone())
+            .map(|n| (n.id.clone(), n.parent_id.clone(), matches!(n.kind, NodeKind::Root), n.size))
             .collect();
-
-        let mut y_cursor = 40.0;
-        let mut mid_centers = Vec::new();
-        for mid in &mid_ids {
-            let kids: Vec<String> = self
-                .graph_nodes
-                .iter()
-                .filter(|k| k.parent_id.as_deref() == Some(mid.as_str()))
-                .map(|k| k.id.clone())
-                .collect();
-            let span = kids.len().max(1) as f32;
-            let block_h = span * gap_y;
-            let ny = y_cursor + (block_h - gap_y) * 0.5;
-            if force || !self.node_positions.contains_key(mid) {
-                self.node_positions.insert(mid.clone(), Pos2::new(col_x[1], ny));
-            }
-            mid_centers.push(ny);
-            for (ki, kid) in kids.iter().enumerate() {
-                if force || !self.node_positions.contains_key(kid) {
-                    self.node_positions
-                        .insert(kid.clone(), Pos2::new(col_x[2], y_cursor + ki as f32 * gap_y));
-                }
-            }
-            y_cursor += block_h + 24.0;
-        }
-
-        let root_y = if !mid_centers.is_empty() {
-            let mn = mid_centers.iter().copied().fold(f32::INFINITY, f32::min);
-            let mx = mid_centers.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            (mn + mx) * 0.5
-        } else {
-            120.0
-        };
-        if force || !self.node_positions.contains_key("root") {
-            self.node_positions.insert("root".to_string(), Pos2::new(col_x[0], root_y));
-        }
-
-        for node in &self.graph_nodes {
-            if placed.contains(&node.id) {
-                continue;
-            }
-            if let Some(at) = self.layout.get(&self.layout_key(&node.id)) {
-                self.node_positions.insert(node.id.clone(), at);
+        // Asked on every pass: a session's place is only found once its conversation is known.
+        for (id, ..) in &nodes {
+            if let Some(at) = self.layout.get(&self.layout_key(id)) {
+                self.node_positions.insert(id.clone(), at);
             }
         }
+        let mut taken: Vec<Rect> = nodes
+            .iter()
+            .filter_map(|(id, .., size)| Some(Rect::from_min_size(*self.node_positions.get(id)?, *size)))
+            .chain(self.card_rects.values().copied())
+            .chain(self.solid_items())
+            .collect();
+        let mut y = 40.0;
+        let mut mids = Vec::new();
+        for (id, _, _, size) in nodes.iter().filter(|(_, parent, root, _)| parent.is_none() && !root) {
+            let at = *self
+                .node_positions
+                .entry(id.clone())
+                .or_insert_with(|| take_room(&mut taken, Rect::from_min_size(Pos2::new(SESSION_X, y), *size)));
+            mids.push(at.y);
+            let mut low = at.y + size.y;
+            for (kid, _, _, kid_size) in nodes.iter().filter(|(_, parent, ..)| parent.as_ref() == Some(id)) {
+                let beside = Pos2::new(at.x + size.x + BESIDE, at.y);
+                let kid_at = *self
+                    .node_positions
+                    .entry(kid.clone())
+                    .or_insert_with(|| take_room(&mut taken, Rect::from_min_size(beside, *kid_size)));
+                low = low.max(kid_at.y + kid_size.y);
+            }
+            y = y.max(low + BLOCK_GAP);
+        }
+        for (id, _, _, size) in nodes.iter().filter(|(_, _, root, _)| *root) {
+            let top = mids.iter().copied().fold(f32::INFINITY, f32::min);
+            let bottom = mids.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let middle = if mids.is_empty() { 120.0 } else { (top + bottom) * 0.5 };
+            // Before the first scan there is only the root; its place waits for the sessions.
+            if !mids.is_empty() || self.has_completed_initial_scan {
+                self.node_positions
+                    .entry(id.clone())
+                    .or_insert_with(|| take_room(&mut taken, Rect::from_min_size(Pos2::new(ROOT_X, middle), *size)));
+            }
+        }
+        for (id, ..) in &nodes {
+            let key = self.layout_key(id);
+            if let (None, Some(&at)) = (self.layout.get(&key), self.node_positions.get(id)) {
+                self.layout.set(key, at);
+            }
+        }
+    }
+
+    /// Where pictures and loose notes are, so nothing is placed on top of them.
+    fn solid_items(&self) -> Vec<Rect> {
+        self.items
+            .iter()
+            .filter(|i| matches!(i, BoardItem::Image { .. } | BoardItem::Note { pinned_node: None, .. }))
+            .map(|item| self.item_bbox(item))
+            .collect()
     }
 
     fn fit_view(&mut self, canvas_rect: Rect) {
@@ -3986,6 +4005,16 @@ fn tag_text(name: &str, status: AgentStatus, secs: Option<f64>) -> String {
 }
 
 // ponytail: width estimated from the char count so hit-testing needs no font context.
+/// Moves `want` down past whatever is in its way, claims that room and returns its corner.
+fn take_room(taken: &mut Vec<Rect>, mut want: Rect) -> Pos2 {
+    const GAP: f32 = 20.0;
+    while let Some(hit) = taken.iter().find(|r| r.expand(GAP * 0.5).intersects(want)).copied() {
+        want = want.translate(Vec2::new(0.0, hit.bottom() + GAP - want.top()));
+    }
+    taken.push(want);
+    want.min
+}
+
 fn tag_size(text: &str, height: f32) -> Vec2 {
     Vec2::new(40.0 + text.chars().count().min(48) as f32 * 7.0, height)
 }
@@ -5012,6 +5041,7 @@ mod tests {
             message_lines: false,
             cards: Vec::new(),
             card_rects: HashMap::new(),
+            card_sizes: HashMap::new(),
             cards_fitted: false,
             cards_loaded: false,
             previews: Default::default(),
@@ -5265,6 +5295,60 @@ mod tests {
         assert!(app.board_busy, "a save was queued");
         app.undo();
         assert_eq!(app.items, [note]);
+    }
+
+    #[test]
+    fn nodes_stay_put_and_new_ones_do_not_cover_them() {
+        let mut app = test_app(mpsc::channel().0, mpsc::channel().1);
+        let session = |pid: i32| {
+            let mut c = mk_claude(pid, AgentStatus::Working, None);
+            c.other_children.push(crate::proc_scan::ChildProc { pid: pid + 1, comm: "mcp".into(), label: "mcp".into() });
+            c
+        };
+        let show = |app: &mut NukeApp, pids: &[i32]| {
+            app.state.claudes = pids.iter().map(|&p| session(p)).collect();
+            app.rebuild_graph();
+            app.auto_layout(false);
+        };
+        show(&mut app, &[10, 20]);
+        let before = app.node_positions.clone();
+        // The first session ends, and the app restarts.
+        app.node_positions.clear();
+        show(&mut app, &[20]);
+        assert_eq!(app.node_positions["claude-20"], before["claude-20"]);
+        assert_eq!(app.node_positions["children-20"], before["children-20"]);
+        // It comes back beside a third: nothing covers anything.
+        show(&mut app, &[20, 10, 30]);
+        let rects: Vec<Rect> =
+            app.graph_nodes.iter().map(|n| Rect::from_min_size(app.node_positions[&n.id], n.size)).collect();
+        for (i, a) in rects.iter().enumerate() {
+            assert!(rects[i + 1..].iter().all(|b| !a.intersects(*b)), "{rects:?}");
+        }
+        assert_eq!(app.node_positions["claude-20"], before["claude-20"]);
+        // A session seen before its conversation is known still goes to its saved place.
+        app.node_positions.clear();
+        app.layout.set("claude-conversation".into(), Pos2::new(900.0, 700.0));
+        show(&mut app, &[40]);
+        app.state.claudes[0].transcript = Some("/x/conversation.jsonl".into());
+        app.rebuild_graph();
+        app.auto_layout(false);
+        assert_eq!(app.node_positions["claude-40"], Pos2::new(900.0, 700.0));
+        // Nothing new lands on a picture.
+        app.items.push(BoardItem::Image {
+            id: "img".into(),
+            url: String::new(),
+            filename: String::new(),
+            x: 180.0,
+            y: 0.0,
+            w: 400.0,
+            h: 400.0,
+            author: None,
+            used_by: Vec::new(),
+        });
+        app.layout.clear();
+        app.auto_layout(true);
+        let picture = Rect::from_min_size(Pos2::new(180.0, 0.0), Vec2::splat(400.0));
+        assert!(app.graph_nodes.iter().all(|n| !picture.intersects(Rect::from_min_size(app.node_positions[&n.id], n.size))));
     }
 
     #[test]

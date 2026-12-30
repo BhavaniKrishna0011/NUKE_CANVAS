@@ -322,7 +322,8 @@ impl NukeApp {
         for shown in &self.cards {
             let id = shown.card.id();
             if let Some(at) = self.layout.get(&["card:", &id].concat()) {
-                self.card_rects.entry(id).or_insert(Rect::from_min_size(at, size_of(&shown.card)));
+                let size = self.card_sizes.get(&id).copied().unwrap_or_else(|| size_of(&shown.card));
+                self.card_rects.entry(id).or_insert(Rect::from_min_size(at, size));
             }
         }
         for i in 0..self.cards.len() {
@@ -330,11 +331,12 @@ impl NukeApp {
             if self.card_rects.contains_key(&id) {
                 continue;
             }
-            let size = size_of(&self.cards[i].card);
+            let size = self.card_sizes.get(&id).copied().unwrap_or_else(|| size_of(&self.cards[i].card));
             let owner = self.card_owner(&self.cards[i].card).and_then(|o| self.node_rect(&o));
             let mut spot = Rect::from_min_size(Pos2::new(owner.map_or(left, |r| r.left()), bottom + 56.0), size);
             // Side by side, so lines do not run through cards; wrap at the board's width.
-            while let Some(hit) = self.card_rects.values().find(|r| r.intersects(spot)).copied() {
+            let items = self.solid_items();
+            while let Some(hit) = self.card_rects.values().chain(&items).find(|r| r.intersects(spot)).copied() {
                 let mut next = Pos2::new(hit.right() + 24.0, spot.top());
                 if next.x + size.x > left + width {
                     next = Pos2::new(left, hit.bottom() + 24.0);
@@ -415,6 +417,7 @@ impl NukeApp {
             if response.dragged() {
                 self.layout.set(["card:", &id].concat(), response.rect.min);
             }
+            self.card_sizes.insert(id.clone(), response.rect.size());
             self.card_rects.insert(id, response.rect);
         }
         if let Some(id) = dismiss {
